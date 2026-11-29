@@ -225,12 +225,13 @@ function plainText(blocks) {
   return blocks.map((b) => b.text || (b.kind === 'tool_use' ? b.name : ''))
     .filter(Boolean).join(' ');
 }
-// ---------- 按模型估算美元花费（每百万 token 报价，来自 Anthropic 官方定价）----------
-// in/out 为输入/输出单价；cr 为缓存读取单价（缺省按输入价 ×0.1，Opus 5.5 / Fable 5.1 另有报价）。
-// 缓存写入：usage.cache_creation 带 5m/1h 拆分时分别按 ×1.25 / ×2 计，
-// 老记录没拆分就全按 5 分钟档 ×1.25 估算。非精确账单。
+// ---------- 按模型估算美元花费（每百万 token 官方标准参考报价）----------
+// in/out 为输入/输出单价；cr 为缓存读取单价（缺省按输入价 ×0.1；各家模型自带报价时直接取 cr）。
+// 缓存写入：Claude usage.cache_creation 带 5m/1h 拆分时分别按 ×1.25 / ×2 计，
+// 老记录没拆分就全按 5 分钟档 ×1.25 估算。非精确账单（未计长上下文加价 / Batch 折扣）。
 // 新模型上线要在这里补一行，否则该模型的花费整个不计入统计。
 const PRICING = {
+  // Anthropic Claude
   'claude-fable-5-1': { in: 10, out: 50, cr: 0.25 },
   'claude-mythos-5-1': { in: 10, out: 50 },
   'claude-fable-5': { in: 10, out: 50 },
@@ -248,12 +249,62 @@ const PRICING = {
   'claude-sonnet-4-5': { in: 3, out: 15 },
   'claude-sonnet-4-0': { in: 3, out: 15 },
   'claude-haiku-4-5': { in: 1, out: 5 },
+  // Google Gemini（agy / Gemini API 官方标准价；Gemini 4 Carbon/Argon 2026-12-01 起按标准价计，
+  // Gemini 3.8 Flash 2026-12-31 前为尝鲜价 $0.75/$3.75）
+  'gemini-4-neon': { in: 3, out: 15, cr: 0.15 },
+  'gemini-4-carbon': { in: 4, out: 20, cr: 0.2 },
+  'gemini-4-argon': { in: 4, out: 20, cr: 0.2 },
+  'gemini-4-hydrogen': { in: 1.5, out: 7.5, cr: 0.075 },
+  'gemini-3.8-flash': { in: 0.75, out: 3.75, cr: 0.075 },
+  'gemini-3.5-flash': { in: 1.5, out: 9, cr: 0.15 },
+  'gemini-3.5-flash-lite': { in: 0.3, out: 2.5, cr: 0.03 },
+  'gemini-3.1-pro': { in: 2, out: 12, cr: 0.2 },
+  'gemini-3-pro': { in: 2, out: 12, cr: 0.2 },
+  'gemini-2.5-pro': { in: 1.25, out: 10, cr: 0.125 },
+  'gemini-2.5-flash': { in: 0.3, out: 2.5, cr: 0.03 },
+  // OpenAI（Codex / GPT-5 系列与 o 系列官方标准价）
+  'gpt-5.6': { in: 4, out: 20, cr: 0.4 },
+  'gpt-5.6-sol': { in: 4, out: 20, cr: 0.4 },
+  'gpt-5.5': { in: 5, out: 30, cr: 0.5 },
+  'gpt-5.4': { in: 2.5, out: 15, cr: 0.25 },
+  'gpt-5.4-mini': { in: 0.75, out: 4.5, cr: 0.075 },
+  'gpt-5.4-nano': { in: 0.2, out: 1.25, cr: 0.02 },
+  'gpt-5.4-pro': { in: 30, out: 180, cr: 30 },
+  'gpt-5.3-codex': { in: 1.75, out: 14, cr: 0.175 },
+  'gpt-5.3': { in: 1.75, out: 14, cr: 0.175 },
+  'gpt-5.2-codex': { in: 1.75, out: 14, cr: 0.175 },
+  'gpt-5.2': { in: 1.75, out: 14, cr: 0.175 },
+  'gpt-5.2-pro': { in: 21, out: 168, cr: 21 },
+  'gpt-5.1-codex-max': { in: 1.25, out: 10, cr: 0.125 },
+  'gpt-5.1-codex-mini': { in: 0.25, out: 2, cr: 0.025 },
+  'gpt-5.1-codex': { in: 1.25, out: 10, cr: 0.125 },
+  'gpt-5.1': { in: 1.25, out: 10, cr: 0.125 },
+  'gpt-5-codex': { in: 1.25, out: 10, cr: 0.125 },
+  'gpt-5': { in: 1.25, out: 10, cr: 0.125 },
+  'o3': { in: 2, out: 8, cr: 0.5 },
+  'o4-mini': { in: 1.1, out: 4.4, cr: 0.275 },
+};
+// agy 展示名别名（如 Orchestrator (Neon)）
+const MODEL_ALIASES = {
+  'orchestrator (neon)': 'gemini-4-neon',
+  'orchestrator (carbon)': 'gemini-4-carbon',
+  'orchestrator (argon)': 'gemini-4-argon',
+  'orchestrator (hydrogen)': 'gemini-4-hydrogen',
 };
 function priceFor(model) {
   if (!model) return null;
   if (PRICING[model]) return PRICING[model];
-  const noDate = model.match(/^(.*)-\d{8}$/); // 去掉形如 -20250929 的日期后缀再查一次
-  if (noDate && PRICING[noDate[1]]) return PRICING[noDate[1]];
+  let key = String(model).trim().toLowerCase();
+  if (MODEL_ALIASES[key]) key = MODEL_ALIASES[key];
+  if (PRICING[key]) return PRICING[key];
+  // 兼容 agy 展示名（如 "Gemini 4 Neon (High)"）→ "gemini-4-neon"
+  key = key.replace(/\s*\((?:high|medium|low|minimal)\)\s*$/i, '').replace(/\s+/g, '-');
+  if (PRICING[key]) return PRICING[key];
+  // 去掉日期后缀（-20250929 / -2026-03-05）与思考档位/preview/chat 后缀再查一次
+  key = key.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, '');
+  if (PRICING[key]) return PRICING[key];
+  key = key.replace(/-(?:high|medium|low|minimal|preview|latest|chat-latest|chat)$/, '');
+  if (PRICING[key]) return PRICING[key];
   return null;
 }
 function costOf(u, model) {
@@ -582,7 +633,8 @@ function parseCodexSession(id, filePath) {
 // 主存储是 conversations/<uuid>.db（SQLite，步骤还是 protobuf blob），零依赖读不动；
 // 用 brain/<uuid>/.system_generated/logs/transcript_full.jsonl（CLI 同步导出的 JSONL）。
 // 局限：被压缩过的老会话 transcript 可能缺开头（有 CHECKPOINT 标记），个别会话没有 transcript；
-// transcript 里没有 token 用量，usage 恒为零。工作区 / 起止时间来自根下 history.jsonl。
+// 新版 PLANNER_RESPONSE 带 model / input_tokens / cache_read_tokens / output_tokens（input_tokens 已不含缓存读），
+// 没带这些字段的老记录 usage 计为 0。工作区 / 起止时间来自根下 history.jsonl。
 const AGY_ID_RE = /^[0-9a-f-]{36}$/i;
 function agyFile(id) {
   if (!AGY_ID_RE.test(id || '')) return null;
@@ -635,7 +687,14 @@ function parseAgySession(id, filePath) {
   const messages = [];
   let model = '', firstPrompt = '';
   let firstTs = null, lastTs = null;
-  const msgsByDay = {};
+  const usage = zeroU(), usageByDay = {}, msgsByDay = {};
+  const addTok = (u, ts, m) => {
+    const mod = m || model || '(unknown)';
+    addU(usage, u, mod);
+    const day = ts ? String(ts).slice(0, 10) : '';
+    const byModel = usageByDay[day] = usageByDay[day] || {};
+    addU(byModel[mod] = byModel[mod] || zeroU(), u, mod);
+  };
   const push = (role, ts, isMeta, blocks, extra) => {
     if (!blocks.length) return;
     if (ts) { if (!firstTs) firstTs = ts; lastTs = ts; }
@@ -653,7 +712,7 @@ function parseAgySession(id, filePath) {
       case 'USER_INPUT': {
         const c = String(o.content || '');
         // 正文在 <USER_REQUEST> 里；其余包裹（ADDITIONAL_METADATA / USER_SETTINGS_CHANGE…）
-        // 是环境注入。模型名顺带从设置变更记录里挖出来（transcript 没有别的模型字段）
+        // 是环境注入。旧记录没有 PLANNER_RESPONSE.model 时，顺带从设置变更里挖模型名
         const m = c.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
         // 模型名里有点（Gemini 3.5），到「句号+空白 / 行尾」才截断
         const sm = c.match(/`Model Selection` from [^\n]*? to (.*?)(?:\.\s|\.$|\n|$)/);
@@ -665,6 +724,18 @@ function parseAgySession(id, filePath) {
         break;
       }
       case 'PLANNER_RESPONSE': {
+        if (typeof o.model === 'string' && o.model.trim()) model = o.model.trim();
+        // 新版 transcript 在 PLANNER_RESPONSE 上直接带用量字段（input_tokens 已不含 cache_read_tokens）；
+        // 没带字段的老记录跳过，保持 0
+        if (Number.isFinite(o.input_tokens) || Number.isFinite(o.output_tokens) ||
+            Number.isFinite(o.cache_read_tokens) || Number.isFinite(o.cache_creation_tokens)) {
+          addTok({
+            input_tokens: Number.isFinite(o.input_tokens) ? o.input_tokens : 0,
+            output_tokens: Number.isFinite(o.output_tokens) ? o.output_tokens : 0,
+            cache_read_input_tokens: Number.isFinite(o.cache_read_tokens) ? o.cache_read_tokens : 0,
+            cache_creation_input_tokens: Number.isFinite(o.cache_creation_tokens) ? o.cache_creation_tokens : 0,
+          }, ts, model);
+        }
         const blocks = [];
         if (o.thinking) blocks.push({ kind: 'thinking', text: String(o.thinking) });
         const text = String(o.content || '').trim();
@@ -713,7 +784,7 @@ function parseAgySession(id, filePath) {
     title: firstPrompt || '(无标题)', firstPrompt,
     cwd, gitBranch: '', agentName: '', mtime: stat.mtimeMs, firstTs, lastTs,
     lastModel: model, msgCount: messages.length, summaries: [],
-    usage: zeroU(), usageByDay: {}, msgsByDay,
+    usage, usageByDay, msgsByDay,
     sidechains: [], messages,
   };
 }
@@ -873,9 +944,9 @@ const INDEX = new Map(); // key -> { stamp, summary }
 (function loadIndex() {
   try {
     const raw = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf8'));
-    if (raw && raw.version === 4 && raw.entries)
+    if (raw && raw.version === 6 && raw.entries)
       for (const [k, v] of Object.entries(raw.entries)) INDEX.set(k, v);
-  } catch { /* 无索引或旧版本 → 首次请求时重建（改了 PRICING 也要升版本号，摘要里存着算好的 cost） */ }
+  } catch { /* 无索引或旧版本 → 首次请求时重建（改了 PRICING 或解析口径也要升版本号，摘要里存着算好的 usage/cost） */ }
 })();
 let saveTimer = null;
 function scheduleSave() {
@@ -885,7 +956,7 @@ function scheduleSave() {
 }
 function saveIndex() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  writeJsonAtomic(INDEX_PATH, { version: 4, entries: Object.fromEntries(INDEX) });
+  writeJsonAtomic(INDEX_PATH, { version: 6, entries: Object.fromEntries(INDEX) });
 }
 function writeJsonAtomic(fp, obj) {
   try {

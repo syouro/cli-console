@@ -76,15 +76,62 @@ test('parseAgySession：包裹剥离 / 思考+工具 / 结果与错误 / 压缩�
   assert.equal(e.blocks[0].kind, 'text');
   assert.match(e.blocks[0].text, /^⚠ There was a problem/);
   assert.equal(c.blocks[0].kind, 'compact');
+  // 没带 token 字段的老记录 usage 保持 0
+  assert.deepEqual(s.usage, { in: 0, out: 0, cw: 0, cr: 0, msgs: 0, cost: 0 });
+  assert.deepEqual(s.usageByDay, {});
+});
+
+test('parseAgySession：新版 PLANNER_RESPONSE 带 model 与 token 字段时累加 usage / usageByDay', () => {
+  const ID2 = '22222222-3333-4444-8555-666666666666';
+  const logs2 = path.join(FIX, 'brain', ID2, '.system_generated', 'logs');
+  fs.mkdirSync(logs2, { recursive: true });
+  const fp2 = path.join(logs2, 'transcript_full.jsonl');
+  fs.writeFileSync(fp2, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-29T07:18:40Z',
+      content: '<USER_REQUEST>\n查一下用量\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-29T07:18:45Z',
+      model: 'gemini-4-neon-high', input_tokens: 10806, cache_read_tokens: 0, output_tokens: 155,
+      content: '好的，我来看一下。' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-29T07:19:10Z',
+      model: 'gemini-4-neon-high', input_tokens: 2882, cache_read_tokens: 8749, output_tokens: 188,
+      content: '检查完毕。' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T01:00:00Z',
+      model: 'gemini-3.8-flash-high', input_tokens: 1000, cache_read_tokens: 2000, output_tokens: 50,
+      content: '切模型续聊。' }),
+    // 无 token 字段的一步（不应多计 msgs）
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T01:01:00Z',
+      content: '旧格式回复。' }),
+  ].join('\n') + '\n');
+  const s = parseAgySession(ID2, fp2);
+  assert.equal(s.lastModel, 'gemini-3.8-flash-high');
+  const neonCost = (13688 * 3 + 343 * 15 + 8749 * 0.15) / 1e6;
+  const flashCost = (1000 * 0.75 + 50 * 3.75 + 2000 * 0.075) / 1e6;
+  assert.equal(s.usage.in, 10806 + 2882 + 1000);
+  assert.equal(s.usage.out, 155 + 188 + 50);
+  assert.equal(s.usage.cw, 0);
+  assert.equal(s.usage.cr, 8749 + 2000);
+  assert.equal(s.usage.msgs, 3);
+  assert.ok(Math.abs(s.usage.cost - (neonCost + flashCost)) < 1e-9);
+  const d1 = s.usageByDay['2026-11-29']['gemini-4-neon-high'];
+  assert.equal(d1.in, 13688);
+  assert.equal(d1.out, 343);
+  assert.equal(d1.cr, 8749);
+  assert.equal(d1.msgs, 2);
+  assert.ok(Math.abs(d1.cost - neonCost) < 1e-9);
+  const d2 = s.usageByDay['2026-11-30']['gemini-3.8-flash-high'];
+  assert.equal(d2.in, 1000);
+  assert.equal(d2.out, 50);
+  assert.equal(d2.cr, 2000);
+  assert.equal(d2.msgs, 1);
+  assert.ok(Math.abs(d2.cost - flashCost) < 1e-9);
 });
 
 test('SOURCES.agy：扫描进索引，src/键正确，claude 页不混入', () => {
   refreshIndex(true);
   const all = listAll();
-  assert.equal(all.length, 1);
-  assert.equal(all[0].src, 'agy');
-  assert.equal(all[0].id, ID);
-  const s = loadSession(all[0].project, ID, 'agy');
+  assert.equal(all.length, 2);
+  assert.ok(all.every((x) => x.src === 'agy'));
+  const s = loadSession(agyProject('/root/codexDir/Hearth'), ID, 'agy');
   assert.ok(s && s.msgCount === 5);
-  assert.equal(loadSession(all[0].project, ID, 'claude'), null); // 跨源取不到
+  assert.equal(loadSession(agyProject('/root/codexDir/Hearth'), ID, 'claude'), null); // 跨源取不到
 });

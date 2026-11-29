@@ -90,8 +90,10 @@
   env `AGY_DIR` 覆盖）；索引键 `agy:<uuid>`。
 - **主存储读不动**：`conversations/<uuid>.db` 是 SQLite、步骤是 protobuf blob（老会话 `.pb`），
   零依赖下不去碰；解析走 `brain/<uuid>/.system_generated/logs/transcript_full.jsonl`
-  （CLI 同步导出的 JSONL，退回 `transcript.jsonl`）。已知局限：**没有 token 用量**（usage 恒零）、
-  被压缩过的超长会话可能缺开头（有 CHECKPOINT 条目）、个别会话没有 transcript。
+  （CLI 同步导出的 JSONL，退回 `transcript.jsonl`）。已知局限：被压缩过的超长会话可能缺开头
+  （有 CHECKPOINT 条目）、个别会话没有 transcript；新版 `PLANNER_RESPONSE` 带 `model` 与
+  `input_tokens`/`cache_read_tokens`/`output_tokens`（已不含缓存读），按字段累加 `usage`/`usageByDay`，
+  没带字段的老记录计为 0。
 - `parseAgySession()` 的坑：
   - USER_INPUT 的正文包在 `<USER_REQUEST>` 里，其余（ADDITIONAL_METADATA /
     USER_SETTINGS_CHANGE…）是环境注入，没包裹的按 isMeta 隐藏；模型名只能从

@@ -72,6 +72,12 @@ test('priceFor: 精确命中、去日期后缀、未知返回 null', () => {
   assert.deepEqual(S.priceFor('claude-opus-4-8'), { in: 5, out: 25 });
   assert.deepEqual(S.priceFor('claude-sonnet-4-5-20250929'), { in: 3, out: 15 });
   assert.equal(S.priceFor('claude-opus-5-5').in, 4);
+  assert.deepEqual(S.priceFor('gemini-4-neon-high'), { in: 3, out: 15, cr: 0.15 });
+  assert.deepEqual(S.priceFor('Gemini 4 Neon (High)'), { in: 3, out: 15, cr: 0.15 });
+  assert.deepEqual(S.priceFor('Orchestrator (Neon)'), { in: 3, out: 15, cr: 0.15 });
+  assert.deepEqual(S.priceFor('Gemini 3.8 Flash (High)'), { in: 0.75, out: 3.75, cr: 0.075 });
+  assert.deepEqual(S.priceFor('gpt-5.4-2026-03-05'), { in: 2.5, out: 15, cr: 0.25 });
+  assert.deepEqual(S.priceFor('gpt-5.3-codex'), { in: 1.75, out: 14, cr: 0.175 });
   assert.equal(S.priceFor('gpt-4'), null);
   assert.equal(S.priceFor(''), null);
 });
@@ -180,7 +186,7 @@ test('blobs.json 落盘且不进 index.json（摘要与 blob 分离）', () => {
   S.search('alpaca', false);                               // 触发 blob 载入
   S.saveIndex(); S.saveBlobs();                             // 强制落盘（跳过 3s 防抖）
   const idx = JSON.parse(fs.readFileSync(process.env.INDEX_PATH, 'utf8'));
-  assert.equal(idx.version, 4);
+  assert.equal(idx.version, 6);
   const anyEntry = Object.values(idx.entries)[0];
   assert.ok(anyEntry.summary && anyEntry.stamp);
   assert.ok(!('text' in anyEntry) && !('think' in anyEntry)); // 摘要索引不含 blob
