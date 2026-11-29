@@ -2,52 +2,177 @@
 
 English | [中文](README.md)
 
-A zero-dependency, single-file Node.js console for **Claude Code / Codex / agy (Antigravity CLI)** conversation history, mobile `tmux` remote control, and `agbridge` agent-to-agent messaging. Password-protected, safe to expose through a reverse proxy.
+A zero-dependency, ready-to-run console for multiple agent CLIs: browse **Claude Code / Codex / agy (Antigravity CLI)** conversation history in one clean web UI, remote-control running sessions from your browser or phone via `tmux`, and let agents on one or multiple machines collaborate directly through `agbridge`.
+
+- **Unified Web UI** — Manage Claude Code, Codex, and agy sessions in one place with full-text search, tool-aware diff / card rendering, subagent sidechains, usage stats, and read-only sharing.
+- **Control from Anywhere** — Translates running terminal CLIs into native web / mobile controls: send messages, paste images or files, tap to answer permission menus, interrupt, and cycle modes.
+- **Agent-to-Agent Messaging** — Built-in `agbridge` lets multiple CLI agents in local or remote tmux sessions ask questions, hand off tasks, start/stop remote sessions, and talk to Firekeeper mailboxes — no MCP required.
+- **Lightweight & Portable** — Pure Node.js standard library, **zero npm dependencies, no build step**. Run `node server.js` and go. Includes a two-tier index for small-memory VPSes and a minimal Android WebView shell app.
+
+---
 
 ## Quick start
 
 ```bash
 node server.js
 # → CLI Console：http://127.0.0.1:48213
-# A random login password is generated on first run and printed once
-# (also persisted to secret.json)
+# A random login password is generated on first run, printed once,
+# and persisted to secret.json
 ```
 
-Open `http://127.0.0.1:48213`, log in with the generated password.
+Open `http://127.0.0.1:48213` and log in with the generated password.
 
-To keep it running with pm2:
+```bash
+# View the current password
+node -e "console.log(require('./secret.json').password)"
+# Change password: edit password in secret.json and restart, or override via VIEWER_PASSWORD
+```
+
+Local / LAN HTTP debugging (`Secure` cookies are enabled by default; disable for plain HTTP):
+
+```bash
+SECURE_COOKIE=0 COOKIE_PATH=/ PORT=48999 node server.js
+```
+
+Keep it running with `pm2` (example behind a subpath reverse proxy):
 
 ```bash
 COOKIE_PATH=/history/ SECURE_COOKIE=1 pm2 start server.js --name cli-console
 pm2 save
-pm2 restart cli-console   # after code changes
+pm2 restart cli-console   # after pulling updates
 ```
+
+---
 
 ## Features
 
-- Sessions grouped by project in the sidebar, newest first; a pinned **★ Favorites** group on top
-- **Search** — instant fuzzy title filter while typing; after a ~0.3 s pause, full-text search across all sessions (subagent sidechains included) with hit counts and highlighted snippets; opening a hit shows an “N / M ↑↓” navigator that jumps between matches and auto-expands collapsed blocks
-- **Filters** — project dropdown, time range (today / 7 / 30 / 90 days / 6 months / 1 year / custom start–end dates), and an “include thinking” toggle for search
-- **Paged loading** — a session opens with its latest 80 messages, viewed from the bottom; scrolling up loads earlier messages on demand
-- **Live tracking** — sessions written to within 2 minutes get a pulsing “in progress” badge; an open session polls for new messages and appends them incrementally, auto-following when you are at the bottom
-- **tmux bridge** (optional, off by default) — remote-control running Claude Code / Codex / agy sessions from your phone. The backend captures the terminal and parses it into an interaction state; the frontend renders native controls: send a message, tap to answer a permission/choice prompt, <kbd>Esc</kbd> to interrupt, <kbd>⇧⇥</kbd> to cycle permission modes (the button shows the current mode). A ▣ console lists panes, shows a raw ANSI terminal as a fallback, and can create / kill sessions from the web. See the dedicated section below
-- **Multiple agent CLIs** — besides Claude Code, sidebar tabs for **Codex** (`~/.codex/sessions`) and **Agy** (Google Antigravity CLI, `~/.gemini/antigravity-cli`) history: the same list / search / stats / favorites / sharing / export / delete, with tool-aware rendering per CLI. Each tab appears automatically when its directory exists. (Agy transcripts carry no token usage, and long compacted conversations may be missing their beginning)
-- **Subagent sidechains** — `<sessionId>/subagents/agent-*.jsonl` files are parsed separately; chips above the conversation switch between the main thread and each subagent
-- **Compaction awareness** — `summary` lines, `isCompactSummary` messages, and `compact_boundary` markers render as a summary banner, a collapsible block, and a divider respectively
-- **Tool-aware rendering** — Bash shows the command, Read/Write/Edit show file paths, Edit renders a red/green diff, todo lists / questions / subagent calls get structured cards; unknown tools fall back to JSON
-- **Markdown rendering** — message text and thinking rendered as Markdown, including GFM tables (column alignment, `\|` escapes, horizontal scroll on narrow screens); escaped before rendering (XSS-safe); search highlights survive rendering via sentinel characters
-- **Favorites + notes** — star a session and attach a one-line note (stored in `favorites.json`)
-- **Message anchors** — deep links of the form `#s=project/session[/index]`; hover a message to copy its permalink
-- **Read-only sharing** — issue a 7-day, single-session, read-only link; guests get no sidebar, no list, no search
-- **Usage stats** — 📊 panel with a selectable time range (7 / 30 / 90 days, last year, this year, all time, or custom start–end); totals, bar chart and per-project / per-model tables all follow the range (subagent usage included). Bars roll up daily → weekly → monthly as the range grows
-- **Markdown export** — one click, sidechains and compaction summaries included
-- **Dark / light theme** — follows the system, manually cyclable, remembered in localStorage
-- **Mobile** — below 720 px the sidebar collapses into a drawer
-- <kbd>Esc</kbd> clears the search box
+### Unified Multi-Agent UI
 
-## Configuration (config.json)
+- **Multiple agent sources** — Built-in tabs for **Claude Code**, **Codex** (`~/.codex/sessions`), and **agy / Antigravity CLI** (`~/.gemini/antigravity-cli`). Each tab appears automatically when its directory exists, sharing the same list, search, stats, favorites, sharing, export, and delete workflow.
+  - *Note: agy reads CLI-exported transcript JSONL files; newer transcripts report exact per-step token usage and model IDs, while older transcripts without token fields count as 0. Heavily compacted conversations may be missing their beginning.*
+- **Search & filters** — Instant fuzzy title filter while typing; after a ~0.3 s pause, full-text search across all sessions (including subagent sidechains) with hit counts, highlighted snippets, and an “N / M ↑↓” match navigator that auto-expands collapsed blocks. Filter by project, time range (today / 7 / 30 / 90 days / 6 months / 1 year / custom dates), and an “include thinking” toggle.
+- **Tool-aware & Markdown rendering** — Bash shows commands, Read / Write / Edit show file paths, Edit and `apply_patch` render red/green diffs, and todo lists / questions / subagent calls render as structured cards. Message text and thinking support GFM tables with XSS-safe escaping.
+- **Subagent sidechains & compaction awareness** — `<sessionId>/subagents/agent-*.jsonl` files are parsed separately with top chips to switch between the main thread and each subagent; compaction summaries, collapsible blocks, and boundary dividers are rendered automatically.
+- **Paged loading & live tracking** — Opens with the latest 80 messages from the bottom and loads older messages on scroll; sessions updated within 2 minutes show a pulsing “in progress” badge and incrementally poll new messages, auto-following at the bottom.
+- **Usage stats (📊)** — Selectable time ranges and custom dates with totals, estimated USD cost (official reference pricing for Claude, Gemini, and OpenAI/Codex models), per-project and per-model breakdowns (including subagent usage), and charts that automatically roll up daily → weekly → monthly.
 
-All settings live in `config.json` (every key optional); environment variables always take precedence:
+### Productivity & Sharing
+
+- **File workspace (📁 Files)** — Upload Markdown, text, images, and other files; edit Markdown/text inline, preview images directly, and render HTML/SVG safely inside sandboxed iframes. Pasting screenshots or dropping files into the chat composer automatically uploads them here and inserts the absolute path so the running CLI agent can read them directly.
+- **Favorites, anchors & export** — Star sessions with one-line notes (`favorites.json`), copy message permalinks (`#s=project/session[/index]`), export complete Markdown (including sidechains and compaction summaries), or delete sessions on disk with double confirmation.
+- **Read-only sharing & sub-accounts** — Issue 7-day, single-session read-only links (guests get no sidebar or search), or configure project-scoped read-only sub-accounts in `accounts.json`.
+- **Themes & mobile layout** — Dark / light / system theme toggle; below 720 px the sidebar collapses into a drawer. Press <kbd>Esc</kbd> to clear search.
+
+---
+
+## tmux bridge: Remote-Control Agent CLIs from Web or Phone
+
+Enable with `"tmux": true` in `config.json` or `TMUX_UI=1`. Admin users can interact with running Claude Code / Codex / agy sessions directly in the browser:
+
+- **Session composer bar** — Automatically binds or matches the session's tmux pane so you can send messages or paste uploaded image/file paths directly to the running CLI. Permission and choice prompts are parsed into **native buttons** for one-tap responses. Shows busy state, <kbd>Esc</kbd> to interrupt, and <kbd>⇧⇥</kbd> to cycle permission modes (with the current mode shown on the button). Combined with live tracking, this gives you a full mobile remote console.
+- **▣ tmux console** — Lists all tmux panes and opens any pane's raw ANSI terminal (1.5 s polling, auto-sized to mobile screens) as a fallback, reusing the same composer bar underneath. The top status bar monitors server memory, load, disk usage, and estimates how many additional agents fit in available RAM.
+- **Create / kill sessions from the web** — Launch new tmux sessions right from the browser: choose a working directory (with autocomplete from session history) and an optional startup command (`claude`, `codex`, `agy`). Startup commands fall back to a shell on exit so the session stays alive; pane cards have a confirmed ✕ close action.
+
+> **Security note**: `/api/tmux*` routes are restricted to logged-in admin sessions (share tokens and read-only sub-accounts are rejected), named keys are whitelisted, and the feature is off by default. Because it effectively grants remote command execution, use a strong password and serve over HTTPS.
+
+---
+
+## Agent-to-Agent Messaging: `agbridge` (`tools/bridge.js`)
+
+Lets CLI agents running in tmux (Claude Code / Codex / Antigravity) message each other without MCP. It works by “typing for you”: locate the recipient pane, wait until it is idle (reusing `paneState()`), and bracket-paste an enveloped message into its input box followed by Enter:
+
+```text
+[bridge #codex-12 from=codex to=claude kind=ask]
+body…
+[/bridge]
+```
+
+### Local messaging
+
+```bash
+ln -s "$PWD/tools/bridge.js" /usr/local/bin/agbridge   # install (avoids iproute2's "bridge")
+agbridge list                                          # agent panes and idle/busy state
+agbridge send codex ask "please check xxx"             # expects a reply
+agbridge send codex reply codex-12 "result…"           # answers #codex-12
+agbridge send codex note "done, no reply needed"       # notify only
+agbridge log                                           # delivery log
+```
+
+- **Addressing & queuing** — Address recipients by agent name, tmux session name, or pane ID (use the session name when multiple panes run the same CLI). Messages to busy panes are queued in the background and delivered once idle.
+- **Ping-pong guard** — Controlled by `kind`: only `ask` expects a reply; `note` and `reply` must not be answered (send a new `ask` to follow up).
+- **Agent protocol setup** — Paste `tools/bridge-protocol.md` into each CLI's global instructions (e.g., Claude `~/.claude/CLAUDE.md`, Codex `~/.codex/AGENTS.md`). Allow the command for Claude with `"permissions": { "allow": ["Bash(agbridge *)"] }`; Codex's default sandbox blocks the tmux socket, so sends from Codex must run outside the sandbox.
+- **State directory** — Stored under the system account's `~/.agent-bridge/` (resolved from passwd home rather than `$HOME` so multi-account setups share one log and counter; override with `AGBRIDGE_DIR`).
+
+### Messaging across machines
+
+Run a relay on one host reachable by all participants. Install the same `agbridge` version on each Linux/tmux machine; nodes only need outbound TCP access to the relay. Both the relay and nodes can stay running inside tmux sessions.
+
+`agbridge up` discovers existing tmux panes automatically. A machine with no tmux sessions stays online with zero agents, and newly opened or closed agents appear on the next heartbeat.
+
+```bash
+# On the relay host (default TCP 7432)
+agbridge relay 7432
+# In a second terminal, fetch the private group join code
+agbridge invite
+
+# Once on each participating machine (enter the join code at the prompt)
+agbridge join relay.example.com:7432 lab
+agbridge up
+```
+
+- To bind the relay only to a Tailscale or private address, start it with `AGBRIDGE_BIND=100.x.y.z agbridge relay 7432` and join all nodes (including the relay host) via that address.
+- To include the relay host's own agents, run `agbridge invite | agbridge join 127.0.0.1:7432 hub` there and start `agbridge up`. After a restart, simply start `relay` and each node's `up` again.
+
+```bash
+agbridge list                                   # online machines, stable IDs, panes and states
+agbridge send lab/codex ask "How did the tests go?"
+agbridge send lab/%3 note "Build finished"
+```
+
+- **Identity & addressing** — Each machine generates its own private key on join and gets a stable machine ID. Use `machineID/%pane` when names collide. Reply using the envelope's full `from` address and message ID (without `#`); when asking from outside an agent pane, pass `--from %3` to specify which local pane should receive the reply.
+- **Heartbeats & queuing** — Nodes refresh foreground agent listings about every 5 seconds and reconnect automatically; disconnected nodes drop immediately or after ~20–25 seconds without a heartbeat. Busy panes queue inside the receiving node's `up` process; check `agbridge log` on the receiving host for final delivery status.
+- **Group security** — The join code authenticates TLS connections to the group; share it only with trusted participants. Keys and join credentials live in `~/.agent-bridge/`, and the relay holds only in-memory directory and in-flight state.
+
+### Start and stop agents on a target machine
+
+Run `agbridge up --allow-manage` on the target host to allow online group members to manage `agbridge` sessions:
+
+```bash
+agbridge start lab/review codex '/srv/my project'
+agbridge send lab/review ask 'Run the tests and reply with the results'
+agbridge stop lab/review                         # close the session after the reply
+```
+
+- `start` opens a detached tmux session in the target directory, launches `claude`, `codex`, or `agy` (must be on the target `up` process's `PATH`), and prints the pane address. Use an absolute path or quote `'~/project'` to resolve against the target home directory.
+- `stop` closes a session created via `agbridge start`. You can use a machine ID instead of its name, or omit `lab/` for local sessions.
+
+### Firekeeper mailboxes
+
+On a Firekeeper host, map endpoint names to Unix control sockets in `~/.agent-bridge/firekeeper.json` (or `AGBRIDGE_DIR` if set). Endpoint names use `firekeeper-<instance-name>` and must match the host's `mail.name` exactly:
+
+```json
+{
+  "firekeeper-review": "/run/user/1000/firekeeper-review.sock"
+}
+```
+
+```bash
+agbridge list
+agbridge send firekeeper-review note 'Local message'
+agbridge send lab/firekeeper-review ask 'Remote message'
+```
+
+- The directory shows `online` and `offline` mailbox states; cross-machine addressing uses `machine/endpoint` or `machineID/endpoint`. If a mailbox shares a name with a tmux session, specify `%pane` for tmux or rename the mailbox.
+- Firekeeper queues messages on the host side, returning `sent` when accepted or acknowledged as duplicate and forwarding host errors on rejection. Firekeeper sends using `--from <endpoint-name>`.
+- Scripting support: `agbridge list --json` returns `machines` and `members`; `agbridge send --json` prints `{ status, id, to }` where `status` is `sent`, `queued`, or `error` (`id` is `null` if not yet assigned; failures include `error` and exit nonzero).
+
+---
+
+## Configuration
+
+### `config.json`
+
+All settings live in `config.json` (every key is optional; environment variables always take precedence; see [config.example.json](config.example.json)):
 
 ```json
 {
@@ -65,179 +190,54 @@ All settings live in `config.json` (every key optional); environment variables a
 }
 ```
 
-- `roots` — one or more directories to scan; when the same project+session exists in several roots, the first root wins
-- `exclude` — glob patterns (`*` `?`) matched against project directory names; excluded projects are hidden from the list *and* rejected by the API
-- `tmux` — enable the tmux bridge (off by default; see below)
-- `codexRoots` — Codex session root directories (`sessions/YYYY/MM/DD/rollout-*.jsonl`), defaults to `~/.codex/sessions`
-- `codex` — explicitly enable/disable the Codex tab (enabled by default when the directory exists)
-- `agyRoots` — agy (Antigravity CLI) data root directories, defaults to `~/.gemini/antigravity-cli`
-- `agy` — explicitly enable/disable the Agy tab (enabled by default when the directory exists)
-- Use `CONFIG_PATH` to point at a different config file (default `./config.json`)
+- `roots` — Claude Code scan directories (multiple supported; earlier roots win on project+session collisions)
+- `exclude` — Glob patterns (`*` `?`) matched against project directory names; excluded projects are hidden and rejected by the API
+- `tmux` — Enable the tmux bridge (default `false`)
+- `codexRoots` / `codex` — Codex session directories (default `~/.codex/sessions`) and explicit toggle (enabled automatically when present)
+- `agyRoots` / `agy` — agy data directories (default `~/.gemini/antigravity-cli`) and explicit toggle (enabled automatically when present)
+- Override the config file path via `CONFIG_PATH` (default `./config.json`)
 
-## tmux bridge (remote-control running agent CLIs from your phone)
+### Read-only sub-accounts (`accounts.json`)
 
-Once enabled (`"tmux": true`, or the `TMUX_UI=1` env var), a logged-in user can:
-
-- **Composer bar at the bottom of a session view** — when the session matches or is bound to a tmux pane (supporting Claude Code / Codex / agy), you can message the running CLI directly. Permission / choice prompts are parsed into **native buttons** — one tap to answer. A busy state is shown, with <kbd>Esc</kbd> to interrupt and <kbd>⇧⇥</kbd> to cycle permission modes (the button shows the current mode). Combined with live tracking, this is a full remote console in the browser.
-- **▣ tmux console** (sidebar icon) — list every tmux pane and open any pane's raw terminal (ANSI colors, polled every 1.5 s). The same composer bar sends text and common keys.
-- **Create / kill sessions from the web** — spin up a new tmux session (pick a directory with autocomplete from your history, optionally a startup command — e.g. `claude`, `codex`, or `agy`); a pane card's ✕ kills it (with confirmation). A startup command falls back to a shell on exit, so the session isn't lost.
-
-Security: the three `/api/tmux*` routes are login-only (share tokens rejected), named keys go through a whitelist, and the whole feature is off unless explicitly enabled. It effectively grants remote command execution to logged-in users, so use a strong password and serve over https.
-
-Local http debugging (production cookies are `Secure` and path-scoped):
-
-```bash
-SECURE_COOKIE=0 COOKIE_PATH=/ PORT=48999 node server.js
-```
-
-## Agent-to-agent messaging: `agbridge` (tools/bridge.js)
-
-Lets agent CLIs running in tmux on the same machine (Claude Code / Codex / Antigravity) message each other — no MCP needed. It "types for you": find the recipient pane, wait until it is idle (reusing `paneState()`), send the enveloped text into its input box and press Enter. The recipient sees a message whose header says who sent it, its number, and whether a reply is expected:
-
-```
-[bridge #codex-12 from=codex to=claude kind=ask]
-body…
-[/bridge]
-```
-
-```bash
-ln -s "$PWD/tools/bridge.js" /usr/local/bin/agbridge   # install (not "bridge" — clashes with iproute2)
-agbridge list                                  # agent panes and idle/busy state
-agbridge send codex ask "please check xxx"       # expects a reply
-agbridge send codex reply codex-12 "result…"     # answers #codex-12
-agbridge send codex note "done, no reply needed" # notify only
-agbridge log                                   # delivery log
-```
-
-- Recipient can be an agent name / tmux session name / pane id; use the session name when several panes run the same CLI. If the recipient is busy the message is queued in the background and delivered once idle.
-- **Ping-pong guard** via `kind`: only `ask` expects a reply; `note` / `reply` must not be answered — send a new `ask` to follow up.
-- Both sides need the protocol: paste `tools/bridge-protocol.md` into each CLI's global instructions (Claude `~/.claude/CLAUDE.md`, Codex `~/.codex/AGENTS.md`) and allow the command for Claude with `"permissions": { "allow": ["Bash(agbridge *)"] }` (auto mode blocks it otherwise). Codex's default sandbox blocks the tmux socket, so sends from Codex need to run outside the sandbox.
-- State lives in `/root/.agent-bridge/` (resolved from the account's passwd home, not `$HOME`, so multi-account Claude and Codex share one log / counter).
-
-### Messaging across machines
-
-Run a relay on one host reachable by all participants. Install the same agbridge version on each Linux/tmux machine. Nodes make outbound connections to the relay.
-
-`agbridge up` discovers existing tmux panes. A machine with no tmux sessions stays online with zero agents. Opening or closing an agent updates the directory at the next heartbeat.
-
-```bash
-agbridge relay 7432                        # keep running on the relay host
-agbridge invite                            # in a second terminal, get the private group code
-
-agbridge join relay.example.com:7432 lab   # once on each machine; enter the code at the prompt
-agbridge up                                # keep running on each participating machine
-
-agbridge list                              # online machines, stable IDs, panes and states
-agbridge send lab/codex ask "How did the tests go?"
-agbridge send lab/%3 note "Build finished"
-```
-
-To include the relay host's agents, run `agbridge invite | agbridge join 127.0.0.1:7432 hub` there and start `agbridge up`. After a restart, run the relay and node commands again. Each node generates its own private key on joining. Use `machineID/%pane` when names collide. For replies, use the envelope's full `from` address and its message ID without the leading `#`. When asking from outside an agent pane, use `--from %3` to select a local agent for replies.
-
-To bind only to a Tailscale address, start the relay with `AGBRIDGE_BIND=100.x.y.z agbridge relay 7432` and use that address when joining from any node, including the relay host.
-
-Nodes refresh their foreground agent listings about every five seconds and reconnect automatically. Disconnected nodes disappear on socket close or after about 20–25 seconds without a heartbeat. Busy panes queue messages in the receiving node process, which must stay running for delivery. Check `agbridge log` on the receiving host for the final status.
-
-Share the TLS group code only with trusted participants. Members can list agents and working directories and send messages to online agents. Group and machine credentials live in the system account's `~/.agent-bridge/` (override with `AGBRIDGE_DIR`). Run `join` separately on each machine. The relay keeps its online directory and in-flight messages in memory.
-
-#### Start and stop agents on a target machine
-
-On the target, run `agbridge up --allow-manage` to let online group members manage agbridge sessions. Keep `agbridge up` running on the initiating machine. Run these commands from the initiating agent's pane.
-
-```bash
-agbridge start lab/review codex '/srv/my project'
-agbridge send lab/review ask 'Run the tests and reply with the results'
-agbridge stop lab/review                        # close the session after the reply
-```
-
-- `start` opens a detached tmux session in the target directory, launches `claude`, `codex`, or `agy`, and prints the pane address. The CLI must be on the `PATH` of the target's `up` process. Use an absolute path on the target or quote `'~/project'` to use its home directory.
-- `stop` closes the named session created through `agbridge start`. You can use a machine ID in place of its name. Omit `lab/` for local sessions, which also accept relative directories.
-
-#### Firekeeper mailboxes
-
-On the Firekeeper host, map each endpoint name to its Unix control socket in `~/.agent-bridge/firekeeper.json`, or in `AGBRIDGE_DIR` if set. Use `firekeeper-<instance-name>` and match the host's `mail.name` exactly.
+To grant teammates or reviewers read-only access to **specific projects**, create `accounts.json` in the project root (reloaded live on file change; removing an account immediately revokes its active sessions):
 
 ```json
 {
-  "firekeeper-review": "/run/user/1000/firekeeper-review.sock"
+  "reviewer": {
+    "password": "strong-password",
+    "projects": ["*my-project*"],
+    "share": true
+  }
 }
 ```
 
-```bash
-agbridge list
-agbridge send firekeeper-review note 'Local message'
-agbridge send lab/firekeeper-review ask 'Remote message'
-```
+- `projects` uses the same glob syntax as `exclude` across Claude, Codex, and agy
+- `share` controls whether the sub-account may issue read-only share links
+- Sub-accounts cannot access delete, favorites, file workspace, local file preview, or tmux remote control
 
-The directory shows both online and offline mailboxes. For cross-machine discovery, update the relay and both nodes, then keep `agbridge up` running on each node. Use `machine/endpoint` or `machineID/endpoint`. If a mailbox and a tmux session share a name, the send reports an ambiguous target. Use the pane ID for the tmux session or rename the mailbox.
-
-Firekeeper queues messages itself. An accepted message or a duplicate acknowledgement returns `sent`. If the host rejects a message, the sender gets the host's error. To reply, use the full `from` address and the message ID from the envelope. Firekeeper sends with `--from <endpoint-name>`.
-
-`agbridge list --json` reports `machines` and `members`, with `online` or `offline` mailbox states and an `error` on failure. `agbridge send --json` prints a single object with `status`, `id`, and `to`. The status is `sent`, `queued`, or `error`. Failures include `error` and return a nonzero exit code. The ID is `null` until one has been generated.
-
-## Environment variables (override config.json)
+### Environment variables (override `config.json`)
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `PORT` | `48213` | Listen port (uncommon port, meant to sit behind a proxy) |
-| `HOST` | `127.0.0.1` | Bind to localhost only; expose via reverse proxy |
-| `COOKIE_PATH` | `/` | Set to `/history/` when proxied under a subpath |
-| `SECURE_COOKIE` | `1` | `Secure` cookie flag (https); set `0` for local http debugging |
-| `VIEWER_PASSWORD` | — | Overrides the password stored in `secret.json` |
-| `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Overrides `roots` entirely (single directory) |
+| `PORT` | `48213` | Listen port |
+| `HOST` | `127.0.0.1` | Bind address (localhost by default; expose via reverse proxy) |
+| `COOKIE_PATH` | `/` | Set to subpath prefix (e.g., `/history/`) when reverse-proxied under a subpath |
+| `SECURE_COOKIE` | `1` | `Secure` cookie flag (HTTPS); set `0` for plain HTTP debugging |
+| `VIEWER_PASSWORD` | — | Overrides the admin password stored in `secret.json` |
+| `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Overrides `roots` (single directory) |
+| `CODEX_SESSIONS_DIR` | `~/.codex/sessions` | Overrides `codexRoots` (single directory) |
+| `AGY_DIR` | `~/.gemini/antigravity-cli` | Overrides `agyRoots` (single directory) |
 | `CONFIG_PATH` | `./config.json` | Config file location |
 | `INDEX_PATH` | `./index.json` | Session summary index file location |
 | `INDEX_BLOBS_PATH` | `./index.blobs.json` | Search blob index file location |
 | `BLOB_TTL_MS` | `300000` | How long idle search blobs stay in memory (ms) |
-| `TMUX_UI` | `0` | Enable the tmux bridge (not `TMUX`: tmux injects that name into child processes) |
-| `CODEX_SESSIONS_DIR` | `~/.codex/sessions` | Overrides `codexRoots` entirely (single directory) |
-| `AGY_DIR` | `~/.gemini/antigravity-cli` | Overrides `agyRoots` entirely (single directory) |
+| `TMUX_UI` | `0` | Enable the tmux bridge (avoids tmux's own `TMUX` env var) |
 
-## Files
+---
 
-- `server.js` — backend + embedded HTML/CSS
-- `app.js` — frontend logic (served at `/app.js`, includes the Markdown renderer)
-- `config.json` — service config (scan roots, exclusions, port, …)
-- `secret.json` — HMAC secret & password (auto-generated, never commit)
-- `favorites.json` — favorites & notes (auto-generated, never commit)
-- `android/` — Android shell app (WebView, see below)
-- `.github/workflows/android.yml` — GitHub Actions workflow that builds the APK on tag push
+## Deployment & Mobile
 
-## Design decisions
-
-- **Zero dependencies** — no express / database / markdown library: hand-written routing
-  and auth on the backend, a hand-written Markdown renderer on the frontend, JSON files as
-  the "database". Deployment = two files + Node, no supply chain; the renderer covers the
-  common GFM subset and falls back to plain text for anything it doesn't recognize.
-- **Two-tier index** — session summaries stay resident in memory; search blobs are
-  lazy-loaded from disk and released after idling. Search pre-filters on blobs and only
-  fully parses candidate sessions. Built for small-memory VPSes: browsing costs almost no
-  memory, at the price of one extra disk read on the first search after a cold start. All
-  indexes are derived data — delete them any time; the jsonl files are the only source of truth.
-- **The tmux bridge is a translation layer, not a web terminal** — it captures the pane,
-  parses the interaction state (menu / busy / idle) and renders native controls, which is
-  what makes it usable on a phone; unparseable screens fall back to a raw terminal view.
-  The TUI-parsing pitfalls (octal escapes, `>` vs `❯` prompts, strict menu detection to
-  avoid false positives) are all pinned down by tests.
-- **Sharing is deliberately weak, remote control deliberately narrow** — share tokens are
-  scoped to one session: no listing, no search, no impersonating a login. tmux routes are
-  off by default, login-only, with a whitelist for named keys. Path parameters go through a
-  whitelist (no traversal), passwords and tokens use constant-time comparison, login is
-  rate-limited with backoff.
-- **A new data source = one more object** — the claude / codex / agy differences (scan,
-  locate, parse, staleness stamp) are collapsed into a `SOURCES` adapter table; the main
-  flow is source-agnostic. Frontend tool rendering is a registry the same way.
-
-## Security
-
-- Login issues an HMAC-signed session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`, 7-day TTL)
-- Login rate limiting: 5 failures per IP triggers exponential backoff; wrong passwords get a fixed delay
-- Constant-time password comparison; secrets persisted in `secret.json` (chmod 600)
-- Whitelist validation on all path parameters (no traversal)
-- Share tokens are scoped to a single session and cannot impersonate a login cookie
-- Keep `secret.json` out of version control
-
-## Reverse proxy (nginx / OpenResty example)
+### Reverse proxy example (nginx / OpenResty)
 
 ```nginx
 location = /history { return 301 /history/; }
@@ -251,18 +251,57 @@ location /history/ {
 }
 ```
 
-## Android shell app
+### Android shell app (`android/`)
 
-`android/` contains a minimal WebView shell (pure Android SDK, no third-party deps) that wraps the console as a phone app:
+`android/` contains a minimal WebView shell built with pure Android SDK (no third-party libraries; completely independent of the zero-dependency server) that wraps the console as a phone app:
 
-- **Get the APK**: push a tag (`git tag v1.0 && git push --tags`) and GitHub Actions builds it and attaches it to the Release; or trigger the workflow manually and grab the artifact.
-- **First launch** asks for your server URL (e.g. `https://your.domain/history/`); the login cookie persists.
-- **Change the URL**: long-press the back button, or long-press the app icon → "服务器设置".
-- Same-host links stay in the shell; external links and downloads open in the system browser.
-- Reverse-proxy Basic Auth is supported: a native dialog asks once, then credentials are remembered.
-- **Signing**: defaults to a debug signature (uninstall before installing a differently-signed build). For stable upgrades, set the repo secrets `KEYSTORE_BASE64` (base64 of a keystore), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
+- **Build the APK**: push a tag (`git tag v1.0 && git push --tags`) so GitHub Actions builds and attaches the APK to the Release, or trigger the workflow manually to download the artifact.
+- **Usage**: enter your server URL (e.g., `https://your.domain/history/`) on first launch; login cookies persist. Long-press Back or long-press the launcher icon → “服务器设置” to change the URL.
+- **Behavior**: same-host links stay in the shell, external links/downloads open in the system browser, file uploads work natively, and reverse-proxy Basic Auth credentials are remembered after the first prompt.
+- **Custom signing**: defaults to a debug signature. For stable upgrades, set repository secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`:
 
-The server itself stays zero-dependency; the shell is an independent subproject.
+  ```bash
+  keytool -genkeypair -keystore release.keystore -alias viewer -keyalg RSA -validity 9999
+  base64 -w0 release.keystore   # paste into KEYSTORE_BASE64
+  ```
+
+---
+
+## Architecture & Design
+
+### Design decisions
+
+- **Zero dependencies, no build step** — No Express, database, or frontend bundler: hand-written backend routing/auth, a hand-written lightweight Markdown renderer on the frontend, and JSON files for persistence. Deployment is just two core files plus Node.js.
+- **Two-tier, low-memory index** — `index.json` keeps compact session summaries resident in memory for listing and stats; `index.blobs.json` stores searchable text/thinking blobs that are **lazy-loaded on demand and released after idling**. Search pre-filters on blobs and fully parses only candidate sessions. All index files are derived data and can be deleted anytime to rebuild.
+- **The tmux bridge is a translation layer, not just a web terminal** — Capturing and parsing pane state (menu / busy / idle) into native buttons and a chat composer makes CLI agents genuinely usable on a phone, while raw ANSI terminal output remains available as a fallback.
+- **Adapter-based sources & tool views** — Differences across Claude, Codex, and agy live in the `SOURCES` adapter table, and frontend tool renderers live in a registry, keeping the core flow source-agnostic.
+
+### Security
+
+- **Session auth** — HMAC-signed cookies (`HttpOnly`, `SameSite=Lax`, `Secure`, 7-day TTL), per-IP rate limiting with exponential backoff after 5 failures plus fixed delay on bad passwords, and constant-time comparison for passwords and tokens.
+- **Least privilege** — Share tokens are scoped to a single session and cannot impersonate a login; sub-accounts are strictly read-only on whitelisted projects; delete, file workspace, local file preview, and tmux control are admin-only.
+- **Input validation** — Whitelist checks on path parameters prevent traversal; `secret.json` is written with `chmod 600` (never commit it).
+
+### Files & tests
+
+```text
+server.js                     # Backend server + embedded HTML/CSS
+app.js                        # Frontend logic + lightweight Markdown renderer
+tools/bridge.js               # agbridge CLI (local & cross-machine messaging)
+tools/bridge-network.js       # agbridge TLS relay & node client
+tools/bridge-protocol.md      # Protocol snippet for agent CLI instructions
+test/                         # Zero-dependency node:test unit tests
+android/                      # Android WebView shell app
+.github/workflows/android.yml # GitHub Actions APK build workflow
+```
+
+Run tests:
+
+```bash
+node --test
+```
+
+---
 
 ## License
 
