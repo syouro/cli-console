@@ -61,22 +61,68 @@ function sentinelize(text, terms) {
   });
   return out;
 }
-function mdInline(s) {
-  var codes = [];
-  var h = s.replace(new RegExp(BT + '([^' + BT + ']+)' + BT, 'g'), function (m, p1) {
-    codes.push(p1); return CP + (codes.length - 1) + CP;
+function escAttr(s) { return esc(s).replace(/"/g, '&quot;'); }
+function previewPath(raw, cwd, isLink) {
+  if (cwd == null) return '';
+  var p = raw;
+  if (isLink) {
+    p = p.split('#')[0];
+    try { p = decodeURIComponent(p); } catch (e) { return ''; }
+  }
+  p = p.replace(/^(?:sandbox:|file:\/\/)(?=\/)/i, '')
+    .replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
+  if (!PV_RE.test(p) || /[\x00-\x1f\\]/.test(p) || /^(?:[\w+.-]+:|\/\/|~(?!\/))/.test(p)) return '';
+  if (p[0] === '/' || p.startsWith('~/')) return p;
+  return cwd.startsWith('/') ? cwd.replace(/\/$/, '') + '/' + p : '';
+}
+function mdInline(s, terms, cwd) {
+  var tokens = [];
+  function hold(html) { tokens.push(html); return CP + (tokens.length - 1) + CP; }
+  function label(text) { return esc(sentinelize(text, terms)); }
+  function preview(path, html) {
+    return '<button type="button" class="docpath" data-path="' + escAttr(path) +
+      '" title="预览 ' + escAttr(path) + '">' + html + '</button>';
+  }
+  // 先收起链接和行内代码，避免把链接标签、网址或生成的 HTML 属性再次当作文件名解析。
+  var inlineToken = /`([^`]+)`|\[([^\[\]]+)\]\((?:<([^>]+)>|((?:[^()\s]|\([^()\s]*\))+))\)/g;
+  var h = s.replace(inlineToken, function (all, code, caption, angled, dest) {
+    if (code !== undefined) {
+      var body = '<code>' + label(code) + '</code>';
+      var file = previewPath(code, cwd, false);
+      return hold(file ? preview(file, body) : body);
+    }
+    var target = angled || dest;
+    var path = previewPath(target, cwd, true);
+    if (path) return hold(preview(path, mdInline(caption, terms, null)));
+    if (/^https?:\/\//i.test(target)) {
+      return hold('<a href="' + escAttr(target) + '" target="_blank" rel="noopener">' +
+        mdInline(caption, terms, null) + '</a>');
+    }
+    return hold(label(all));
   });
-  h = esc(h);
+  // 只对正文中的独立路径建立入口。空格文件名可放在行内代码或尖括号链接中。
+  var bare = /[^\s\x03<>"'`()[\]{},;*!，。；：！？、（）【】“”‘’《》]+/g;
+  function prose(part) {
+    if (cwd == null) return label(part);
+    var pos = 0, out = '';
+    part.replace(bare, function (word, offset) {
+      var name = word.replace(/\.+$/, '');
+      if (!name || /[?=]/.test(name) || /^www\./i.test(name)) return;
+      var file = previewPath(name, cwd, false);
+      if (!file) return;
+      out += label(part.slice(pos, offset)) + hold(preview(file, label(name)));
+      pos = offset + name.length;
+    });
+    return out + label(part.slice(pos));
+  }
+  h = h.split(/(\x03\d+\x03)/).map(function (part) {
+    return part[0] === CP ? part : prose(part);
+  }).join('');
   h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   h = h.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
   h = h.replace(/(^|[\s(])_([^_]+)_(?=$|[\s).,!?])/g, '$1<em>$2</em>');
   h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  h = h.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  h = h.replace(new RegExp(CP + '(\\d+)' + CP, 'g'), function (m, idx) {
-    return '<code>' + esc(codes[+idx]) + '</code>';
-  });
-  return h;
+  return h.replace(/\x03(\d+)\x03/g, function (m, idx) { return tokens[+idx]; });
 }
 // 表格：按 GFM 切单元格（\| 为转义竖线，首尾竖线可省）
 function mdCells(line) {
@@ -98,7 +144,7 @@ function mdIsSep(l) {
   var cs = mdCells(l);
   return cs.length > 0 && cs.every(function (c) { return /^:?-+:?$/.test(c); });
 }
-function mdTable(head, sep, rows) {
+function mdTable(head, sep, rows, inline) {
   var aligns = mdCells(sep).map(function (c) {
     var l = c.charAt(0) === ':', r = c.charAt(c.length - 1) === ':';
     return l && r ? 'center' : r ? 'right' : l ? 'left' : '';
@@ -106,7 +152,7 @@ function mdTable(head, sep, rows) {
   var hs = mdCells(head);
   var cell = function (tag, txt, i) {
     var a = aligns[i] ? ' style="text-align:' + aligns[i] + '"' : '';
-    return '<' + tag + a + '>' + mdInline(txt) + '</' + tag + '>';
+    return '<' + tag + a + '>' + inline(txt) + '</' + tag + '>';
   };
   var out = '<div class="tw"><table class="mtbl"><thead><tr>' +
     hs.map(function (c, i) { return cell('th', c, i); }).join('') + '</tr></thead><tbody>';
@@ -117,7 +163,7 @@ function mdTable(head, sep, rows) {
   });
   return out + '</tbody></table></div>';
 }
-function mdBlocks(text) {
+function mdBlocks(text, inline, terms) {
   var lines = text.split('\n'), html = [], i = 0, fence = BT + BT + BT;
   var isList = function (l) { return /^\s*([-*+]|\d+[.)])\s+/.test(l); };
   // 表格要看下一行是不是分隔行（|---|---|），所以带一个 lookahead
@@ -129,25 +175,25 @@ function mdBlocks(text) {
   while (i < lines.length) {
     var line = lines[i];
     if (line.slice(0, 3) === fence) {
-      var lang = line.slice(3).split(MA).join('').split(MB).join('').trim().split(/\s+/)[0] || '';
+      var lang = line.slice(3).trim().split(/\s+/)[0] || '';
       var buf = []; i++;
       while (i < lines.length && lines[i].slice(0, 3) !== fence) { buf.push(lines[i]); i++; }
       i++;
       html.push('<div class="codeblock"><div class="cbhead"><span class="cblang">' +
         esc(lang || 'code') + '</span><button type="button" class="cbcopy">复制</button></div>' +
-        '<pre class="cb"><code>' + esc(buf.join('\n')) + '</code></pre></div>');
+        '<pre class="cb"><code>' + esc(sentinelize(buf.join('\n'), terms)) + '</code></pre></div>');
       continue;
     }
     var hm = line.match(/^(#{1,6})\s+(.*)$/);
     if (hm) {
       var lv = Math.min(6, hm[1].length + 2);
-      html.push('<h' + lv + ' class="mh">' + mdInline(hm[2]) + '</h' + lv + '>'); i++; continue;
+      html.push('<h' + lv + ' class="mh">' + inline(hm[2]) + '</h' + lv + '>'); i++; continue;
     }
     if (/^\s*([-*_])\1\1+\s*$/.test(line)) { html.push('<hr>'); i++; continue; }
     if (/^\s*>/.test(line)) {
       var q = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) { q.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
-      html.push('<blockquote>' + mdBlocks(q.join('\n')) + '</blockquote>'); continue;
+      html.push('<blockquote>' + mdBlocks(q.join('\n'), inline, terms) + '</blockquote>'); continue;
     }
     if (isTable(line, lines[i + 1])) {
       var head = line, sep = lines[i + 1], rows = [];
@@ -155,7 +201,7 @@ function mdBlocks(text) {
       while (i < lines.length && lines[i].indexOf('|') >= 0 && !/^\s*$/.test(lines[i])) {
         rows.push(lines[i]); i++;
       }
-      html.push(mdTable(head, sep, rows));
+      html.push(mdTable(head, sep, rows, inline));
       continue;
     }
     if (isList(line)) {
@@ -164,7 +210,7 @@ function mdBlocks(text) {
         items.push(lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, '')); i++;
       }
       html.push((ordered ? '<ol>' : '<ul>') +
-        items.map(function (it) { return '<li>' + mdInline(it) + '</li>'; }).join('') +
+        items.map(function (it) { return '<li>' + inline(it) + '</li>'; }).join('') +
         (ordered ? '</ol>' : '</ul>'));
       continue;
     }
@@ -173,12 +219,14 @@ function mdBlocks(text) {
     while (i < lines.length && !/^\s*$/.test(lines[i]) && !isBlock(lines[i], lines[i + 1])) {
       para.push(lines[i]); i++;
     }
-    html.push('<p>' + para.map(mdInline).join('<br>') + '</p>');
+    html.push('<p>' + para.map(inline).join('<br>') + '</p>');
   }
   return html.join('');
 }
-function md(text, terms) {
-  var out = mdBlocks(sentinelize(text, terms || []));
+function md(text, terms, cwd) {
+  var out = mdBlocks(text.replace(/[\x01-\x03]/g, ''), function (s) {
+    return mdInline(s, terms, cwd);
+  }, terms);
   return out.split(MA).join('<mark>').split(MB).join('</mark>');
 }
 
@@ -636,7 +684,7 @@ var PV_RE = /\.(md|markdown|html?|svg|txt|json|csv|log)$/i;
 function pvBtn(p) {
   p = String(p || '');
   if (SHARE || !ME.admin || !PV_RE.test(p) || !/^[/~]/.test(p)) return ''; // /api/file 仅管理员
-  return ' <button class="pv" data-path="' + esc(p).replace(/"/g, '&quot;') +
+  return ' <button class="pv" data-path="' + escAttr(p) +
     '" title="渲染预览（读取磁盘当前内容）">预览</button>';
 }
 function clip(s, n) {
@@ -857,10 +905,14 @@ function msgEl(m, terms, side, idx) {
   var who = m.role === 'user' ? (side ? '任务' : '你') :
             m.role === 'system' ? '系统' :
             (side ? '子代理' : aiName(current && current.src));
+  var cwd = null;
+  if (m.role === 'assistant' && ME.admin && !SHARE) {
+    cwd = typeof m.cwd === 'string' ? m.cwd : (current && current.cwd) || '';
+  }
   var inner = '';
   m.blocks.forEach(function (b) {
     if (b.kind === 'text')
-      inner += '<div class="block md">' + md(b.text, terms) + '</div>';
+      inner += '<div class="block md">' + md(b.text, terms, cwd) + '</div>';
     else if (b.kind === 'compact')
       inner += '<div class="divider">' + esc(b.text) + '</div>';
     else if (b.kind === 'thinking')
@@ -2058,7 +2110,7 @@ window.addEventListener('popstate', function () {
   pvClose();
 });
 document.addEventListener('click', function (e) {
-  var b = e.target.closest ? e.target.closest('.pv') : null;
+  var b = e.target.closest ? e.target.closest('.pv, .docpath') : null;
   if (!b) return;
   e.preventDefault(); e.stopPropagation(); // 按钮长在 <summary> 里，别顺手折叠了工具块
   openPreview(b.dataset.path);

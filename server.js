@@ -393,6 +393,7 @@ function parseSession(project, id, filePath) {
       if (msg.model && msg.model !== '<synthetic>') lastModel = msg.model;
     }
     const m = { role, ts, isMeta, blocks };
+    if (role === 'assistant' && cwd) m.cwd = cwd;
     if (o.isCompactSummary) m.compact = true;
     if (o.isSidechain) {
       const aid = o.agentId || 'sidechain';
@@ -434,7 +435,7 @@ function parseSession(project, id, filePath) {
         if (ts) { if (!sc.firstTs) sc.firstTs = ts; sc.lastTs = ts; }
         if (!sc.firstPrompt && role === 'user') sc.firstPrompt = plainText(blocks).slice(0, 160);
         if (role === 'assistant') addUsage(msg, ts);
-        sc.messages.push({ role, ts, isMeta: !!o.isMeta, blocks });
+        sc.messages.push({ role, ts, isMeta: !!o.isMeta, blocks, cwd: o.cwd });
       }
       if (sc.messages.length) sidechains.set(sc.agentId, sc);
     } catch { /* skip */ }
@@ -586,7 +587,9 @@ function parseCodexSession(id, filePath) {
         const isHistory = /^The following is the Codex agent history/.test(text);
         if (!firstPrompt && role === 'user' && !isMeta && !isHistory)
           firstPrompt = text.slice(0, 200);
-        push(role, ts, isMeta, [{ kind: 'text', text }], isHistory ? { compact: true } : null);
+        const extra = role === 'assistant' ? { cwd } : {};
+        if (isHistory) extra.compact = true;
+        push(role, ts, isMeta, [{ kind: 'text', text }], extra);
         break;
       }
       case 'reasoning': {
@@ -2571,9 +2574,12 @@ details .body{padding:9px 12px 11px;white-space:pre-wrap;word-break:break-word;
 .md pre.cb code{background:none;border:0;padding:0;white-space:pre;color:var(--ink);font-size:12.5px}
 .md code{background:var(--code-bg);border:1px solid var(--line);border-radius:5px;padding:1px 5px;
   font-family:var(--font-mono);font-size:12.5px;color:var(--ink)}
-.md a{color:var(--accent);text-decoration:underline;text-decoration-color:var(--accent-ring);
+.md .docpath{display:inline;border:0;padding:0;background:none;font:inherit;
+  text-align:inherit;overflow-wrap:anywhere;cursor:pointer}
+.md .docpath code{color:inherit}
+.md a,.md .docpath{color:var(--accent);text-decoration:underline;text-decoration-color:var(--accent-ring);
   text-underline-offset:2px}
-.md a:hover{text-decoration-color:var(--accent)}
+.md a:hover,.md .docpath:hover{text-decoration-color:var(--accent)}
 .md hr{border:0;border-top:1px solid var(--line);margin:14px 0}
 .md strong{font-weight:660}
 /* Markdown 表格 */
