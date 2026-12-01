@@ -107,3 +107,27 @@ test('parseCodexSession 基本解析', () => {
   const day = s.usageByDay['2026-04-08'];
   assert.ok(day && day['gpt-5.4'] && day['gpt-5.4'].out === 291);
 });
+
+test('Codex costs use each turn’s model and count repeated usage snapshots once', () => {
+  const file = path.join(path.dirname(fp), 'cost.jsonl');
+  const usage = { input_tokens: 1e6, cached_input_tokens: 400000,
+    cache_write_input_tokens: 100000, output_tokens: 1e5, reasoning_output_tokens: 5000 };
+  const turn = (model) => ({ type: 'turn_context', payload: { model } });
+  const snapshot = (n, day) => ({
+    timestamp: day + 'T01:00:00Z', type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: usage.input_tokens * n, output_tokens: usage.output_tokens * n },
+      last_token_usage: usage,
+    } },
+  });
+  const first = snapshot(1, '2026-11-29');
+  fs.writeFileSync(file, [turn('gpt-6.2-sol'), first, turn('gpt-6.2-astra'), first,
+    snapshot(2, '2026-11-30'), turn('unlisted'), snapshot(3, '2026-11-30')].map(L).join('\n'));
+  const s = parseCodexSession(id, file);
+  const sol = s.usageByDay['2026-11-29']['gpt-6.2-sol'];
+  assert.deepEqual([sol.msgs, sol.in, sol.cr, sol.cw, sol.out], [1, 500000, 400000, 100000, 100000]);
+  assert.ok(Math.abs(sol.cost - 2.29) < 1e-10);
+  assert.ok(Math.abs(s.usage.cost - (2.29 + 9.16)) < 1e-10);
+  assert.equal(s.usage.msgs, 3);
+  assert.equal(s.usage.unpriced, 1);
+  assert.equal(s.usageByDay['2026-11-30'].unlisted.unpriced, 1);
+});

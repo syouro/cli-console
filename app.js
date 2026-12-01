@@ -266,7 +266,7 @@ function extras(s) {
   var out = '';
   var m = s.lastModel || sessionModels(s)[0];
   if (m) out += '<span>' + esc(shortModel(m)) + '</span>';
-  if (s.usage && s.usage.cost >= 0.005) out += '<span>' + fmtUSD(s.usage.cost) + '</span>';
+  if (s.usage && s.usage.msgs) out += '<span>' + usageCost(s.usage) + '</span>';
   if (s.agentName) out += '<span>⚙ ' + esc(s.agentName) + '</span>';
   if (s.sidechainCount) out += '<span>🤖 ' + s.sidechainCount + ' 子代理</span>';
   if (s.hasSummary) out += '<span>📦 续接</span>';
@@ -335,21 +335,16 @@ async function open(s, jumpIdx) {
   $('#top').classList.remove('open'); $('#more').classList.remove('on'); // 换会话时收起操作栏
   var models = sessionModels(data);
   var mainModel = shortModel(data.lastModel || models[0] || '');
-  var u = data.usage || {};
   var bits = [projName(data.project), '<span id="mcount">' + data.msgCount + ' 条消息</span>',
     mainModel ? ('<span class="mbadge" title="' + esc(models.map(shortModel).join(' / ') || mainModel) +
       '">' + esc(mainModel) + (models.length > 1 ? ' +' + (models.length - 1) : '') + '</span>') : '',
-    (u.in || u.out) ? ('<span class="uchip" id="uchip" title="点击展开按模型的用量明细">↑' +
-      fmtTok(u.out) + ' ↓' + fmtTok(u.in) +
-      (u.cost ? ' · ≈' + fmtUSD(u.cost) : '') + '</span>') : '',
+    '<span class="uchip" id="uchip" title="点击展开按模型的用量明细"></span>',
     data.agentName ? ('⚙ ' + esc(data.agentName)) : '',
     data.gitBranch ? ('⎇ ' + data.gitBranch) : '',
     data.cwd ? ('<span class="mono">' + esc(data.cwd) + '</span>') : '',
     data.firstTs ? new Date(data.firstTs).toLocaleString('zh-CN') : ''].filter(Boolean);
   $('#sub').innerHTML = bits.map(function (b) { return '<span>' + b + '</span>'; }).join('');
   hideUdetail(); // 换会话时收起用量明细
-  var uc = $('#uchip');
-  if (uc) uc.onclick = function () { toggleUdetail(data); };
   $('#exp').onclick = function (e) { // 展开导出菜单（完整 / 纯对话）
     e.stopPropagation();
     $('#exp').parentNode.classList.toggle('open');
@@ -374,6 +369,7 @@ async function open(s, jumpIdx) {
     $('#share').style.display = ME.canShare ? '' : 'none';
     $('#sub').innerHTML += '<span class="robadge">只读账号</span>';
   }
+  showUsage(data);
   syncFavUI(data);
   renderChains(data);
   renderMain(data.messages);
@@ -500,7 +496,12 @@ async function pollLive() {
   try {
     var meta = await apiSession(current, '&meta=1');
     if (!current || meta.id !== current.id) return; // 期间切换了会话
-    current.mtime = meta.mtime;
+    if (current.mtime !== meta.mtime) {
+      current.mtime = meta.mtime;
+      current.usage = meta.usage;
+      current.usageByDay = meta.usageByDay;
+      showUsage(current);
+    }
     var mc = $('#mcount'); if (mc) mc.textContent = meta.total + ' 条消息';
     if (view.mode === 'main' && meta.total > view.total) {
       var delta = await apiSession(current,
@@ -1000,11 +1001,24 @@ function fmtUSD(n) {
   n = n || 0;
   return '$' + (n >= 100 ? n.toFixed(0) : n >= 1 ? n.toFixed(2) : n.toFixed(3));
 }
+function usageCost(u) {
+  if (u.unpriced && u.unpriced === u.msgs) return '暂无定价';
+  var amount = u.cost > 0 && u.cost < 0.001 ? '不足 $0.001' : '≈' + fmtUSD(u.cost);
+  return amount + (u.unpriced ? '（已定价部分）' : '');
+}
+function showUsage(data) {
+  var el = $('#uchip'), u = data.usage || {};
+  if (!el) return;
+  el.parentElement.hidden = !u.msgs;
+  el.textContent = '↑' + fmtTok(u.out) + ' ↓' + fmtTok(u.in) + ' · ' + usageCost(u);
+  el.onclick = function () { toggleUdetail(data); };
+  if ($('#udetail').classList.contains('show')) renderUdetail(data);
+}
 function usageRow(name, u, extra) {
   return '<tr><td>' + esc(name) + '</td>' + (extra || '') +
     '<td>' + u.msgs + '</td><td>' + fmtTok(u.out) + '</td><td>' + fmtTok(u.in) +
     '</td><td>' + fmtTok(u.cw) + '</td><td>' + fmtTok(u.cr) +
-    '</td><td>' + fmtUSD(u.cost) + '</td></tr>';
+    '</td><td>' + usageCost(u) + '</td></tr>';
 }
 var USAGE_TH = '<th>消息</th><th>输出</th><th>输入</th><th>缓存写</th><th>缓存读</th><th>花费（估算）</th>';
 // 顶栏用量小字 → 展开/收起本会话按模型的用量明细
@@ -1012,8 +1026,11 @@ function hideUdetail() {
   $('#udetail').classList.remove('show'); $('#udetail').innerHTML = '';
 }
 function toggleUdetail(data) {
+  if ($('#udetail').classList.contains('show')) { hideUdetail(); return; }
+  renderUdetail(data);
+}
+function renderUdetail(data) {
   var el = $('#udetail');
-  if (el.classList.contains('show')) { hideUdetail(); return; }
   var by = {}; // usageByDay（日期→模型→用量）压成 模型→用量
   Object.keys(data.usageByDay || {}).forEach(function (d) {
     Object.keys(data.usageByDay[d]).forEach(function (m) {
@@ -1021,6 +1038,7 @@ function toggleUdetail(data) {
       var u = data.usageByDay[d][m];
       t.in += u.in || 0; t.out += u.out || 0; t.cw += u.cw || 0; t.cr += u.cr || 0;
       t.msgs += u.msgs || 0; t.cost += u.cost || 0;
+      t.unpriced = (t.unpriced || 0) + (u.unpriced || 0);
     });
   });
   var rows = Object.keys(by).sort(function (a, b) { return by[b].out - by[a].out; })
@@ -1069,6 +1087,7 @@ function bucketDays(from, to, daysMap) {
     if (u) {
       b.u.in += u.in; b.u.out += u.out; b.u.cw += u.cw; b.u.cr += u.cr;
       b.u.msgs += u.msgs; b.u.cost += u.cost || 0;
+      b.u.unpriced = (b.u.unpriced || 0) + (u.unpriced || 0);
     }
   }
   return { unit: unit, list: list };
@@ -1127,7 +1146,7 @@ async function openStats() {
     tile(t.sessions, '会话') + tile(t.msgTotal, '消息') +
     tile(fmtTok(t.out), '输出 token') + tile(fmtTok(t.in), '输入 token') +
     tile(fmtTok(t.cw), '缓存写入') + tile(fmtTok(t.cr), '缓存读取') +
-    tile(fmtUSD(t.cost), '花费（估算）') +
+    tile(usageCost(t), '花费（估算）') +
     '</div>' +
     '<h3>' + UNIT_CN[bk.unit] + '输出 token</h3>' +
     '<div class="chart">' + peak + '<div class="cbars">' + bars + '</div>' +
@@ -1167,7 +1186,7 @@ async function openStats() {
       var head = s.from === s.to ? s.from : s.from + ' ~ ' + s.to;
       tip.innerHTML = '<b>' + head + '</b><br>输出 ' + fmtTok(u.out) +
         ' · 输入 ' + fmtTok(u.in) + '<br>缓存写 ' + fmtTok(u.cw) +
-        ' · 读 ' + fmtTok(u.cr) + '<br>' + u.msgs + ' 条回复 · ' + fmtUSD(u.cost);
+        ' · 读 ' + fmtTok(u.cr) + '<br>' + u.msgs + ' 条回复 · ' + usageCost(u);
       tip.style.display = 'block';
       var r = bar.getBoundingClientRect(), c = bar.closest('.chart').getBoundingClientRect();
       var x = r.left - c.left + r.width / 2;

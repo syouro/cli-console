@@ -55,6 +55,7 @@ pm2 restart cli-console   # after pulling updates
 - **Subagent sidechains & compaction awareness** — `<sessionId>/subagents/agent-*.jsonl` files are parsed separately with top chips to switch between the main thread and each subagent; compaction summaries, collapsible blocks, and boundary dividers are rendered automatically.
 - **Paged loading & live tracking** — Opens with the latest 80 messages from the bottom and loads older messages on scroll; sessions updated within 2 minutes show a pulsing “in progress” badge and incrementally poll new messages, auto-following at the bottom.
 - **Usage stats (📊)** — Selectable time ranges and custom dates with totals, estimated USD cost (official reference pricing for Claude, Gemini, and OpenAI/Codex models), per-project and per-model breakdowns (including subagent usage), and charts that automatically roll up daily → weekly → monthly.
+  - Click the usage figure in a Codex session to see costs by model. Estimates use standard short-context API rates for input, cache reads, cache writes, and output. Models without a rate are marked as unpriced, and mixed totals show the priced subtotal. Actual charges depend on your plan and service tier. [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
 
 ### Productivity & Sharing
 

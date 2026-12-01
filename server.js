@@ -262,9 +262,18 @@ const PRICING = {
   'gemini-3-pro': { in: 2, out: 12, cr: 0.2 },
   'gemini-2.5-pro': { in: 1.25, out: 10, cr: 0.125 },
   'gemini-2.5-flash': { in: 0.3, out: 2.5, cr: 0.03 },
-  // OpenAI（Codex / GPT-5 系列与 o 系列官方标准价）
+  // OpenAI 标准短上下文 USD / 1M tokens：https://developers.openai.com/api/docs/pricing
+  'gpt-6.2-astra': { in: 8, out: 40, cr: 0.4 },
+  'gpt-6.2-sol': { in: 2, out: 10, cr: 0.1 },
+  'gpt-6.1-sol': { in: 2, out: 10, cr: 0.1 },
+  'gpt-6.1-terra': { in: 1, out: 5, cr: 0.05 },
+  'gpt-6-astra': { in: 10, out: 50, cr: 1 },
+  'gpt-6-sol': { in: 2, out: 10, cr: 0.2 },
+  'gpt-6-luna': { in: 0.1, out: 0.5, cr: 0.01 },
   'gpt-5.6': { in: 4, out: 20, cr: 0.4 },
   'gpt-5.6-sol': { in: 4, out: 20, cr: 0.4 },
+  'gpt-5.6-terra': { in: 2, out: 12, cr: 0.2 },
+  'gpt-5.6-luna': { in: 0.2, out: 1.2, cr: 0.02 },
   'gpt-5.5': { in: 5, out: 30, cr: 0.5 },
   'gpt-5.4': { in: 2.5, out: 15, cr: 0.25 },
   'gpt-5.4-mini': { in: 0.75, out: 4.5, cr: 0.075 },
@@ -330,6 +339,7 @@ function addU(t, u, model) {
   t.msgs++;
   const c = costOf(u, model);
   if (c != null) t.cost = (t.cost || 0) + c;
+  else t.unpriced = (t.unpriced || 0) + 1;
 }
 function parseSession(project, id, filePath) {
   const stat = fs.statSync(filePath);
@@ -499,6 +509,7 @@ function parseCodexSession(id, filePath) {
   const messages = [];
   let cwd = '', gitBranch = '', model = '', firstPrompt = '', threadSource = '';
   let firstTs = null, lastTs = null;
+  let previousTotal = null;
   const usage = zeroU(), usageByDay = {}, msgsByDay = {};
   const addTok = (u, ts) => {
     addU(usage, u, model || '(unknown)');
@@ -538,14 +549,23 @@ function parseCodexSession(id, filePath) {
       continue;
     }
     if (o.type === 'event_msg') {
-      // token_count 才是用量的唯一来源；in 里已含缓存读，拆开对齐 claude 的口径
+      // 限额更新也会重发上一笔用量。仅累计值未变时跳过，金额相同的不同请求仍计费。
       if (p.type === 'token_count' && p.info && p.info.last_token_usage) {
+        const total = p.info.total_token_usage;
+        if (total && previousTotal && total.input_tokens === previousTotal.input_tokens &&
+            total.output_tokens === previousTotal.output_tokens &&
+            total.cached_input_tokens === previousTotal.cached_input_tokens &&
+            total.cache_write_input_tokens === previousTotal.cache_write_input_tokens &&
+            total.total_tokens === previousTotal.total_tokens) continue;
+        previousTotal = total;
         const u = p.info.last_token_usage;
         const cr = u.cached_input_tokens || 0;
+        const cw = u.cache_write_input_tokens || 0;
         addTok({
-          input_tokens: Math.max(0, (u.input_tokens || 0) - cr),
+          input_tokens: Math.max(0, (u.input_tokens || 0) - cr - cw),
           output_tokens: u.output_tokens || 0,
           cache_read_input_tokens: cr,
+          cache_creation_input_tokens: cw,
         }, ts);
       } else if (p.type === 'turn_aborted') {
         push('system', ts, false, [{ kind: 'compact', text: '—— 已被打断 ——' }]);
@@ -941,10 +961,11 @@ const INDEX_PATH = process.env.INDEX_PATH || path.join(__dirname, 'index.json');
 const BLOBS_PATH = process.env.INDEX_BLOBS_PATH || INDEX_PATH.replace(/\.json$/, '') + '.blobs.json';
 const BLOB_TTL = Number(process.env.BLOB_TTL_MS) || 5 * 60 * 1000; // 闲置多久后释放 blob 内存
 const INDEX = new Map(); // key -> { stamp, summary }
+const INDEX_VERSION = 7;
 (function loadIndex() {
   try {
     const raw = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf8'));
-    if (raw && raw.version === 6 && raw.entries)
+    if (raw && raw.version === INDEX_VERSION && raw.entries)
       for (const [k, v] of Object.entries(raw.entries)) INDEX.set(k, v);
   } catch { /* 无索引或旧版本 → 首次请求时重建（改了 PRICING 或解析口径也要升版本号，摘要里存着算好的 usage/cost） */ }
 })();
@@ -956,7 +977,7 @@ function scheduleSave() {
 }
 function saveIndex() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  writeJsonAtomic(INDEX_PATH, { version: 6, entries: Object.fromEntries(INDEX) });
+  writeJsonAtomic(INDEX_PATH, { version: INDEX_VERSION, entries: Object.fromEntries(INDEX) });
 }
 function writeJsonAtomic(fp, obj) {
   try {
@@ -1944,10 +1965,10 @@ const server = http.createServer(async (req, res) => {
       };
       const days = {}, byProject = {}, byModel = {};
       const totals = { in: 0, out: 0, cw: 0, cr: 0, msgs: 0, sessions: 0, msgTotal: 0, cost: 0 };
-      const zero = () => ({ in: 0, out: 0, cw: 0, cr: 0, msgs: 0, cost: 0 });
       const add = (t, u) => {
         t.in += u.in; t.out += u.out; t.cw += u.cw; t.cr += u.cr; t.msgs += u.msgs;
         t.cost += u.cost || 0;
+        if (u.unpriced) t.unpriced = (t.unpriced || 0) + u.unpriced;
       };
       let minDay = '', maxDay = '';               // 全库数据的实际边界，给前端做「全部」区间
       const bound = (day) => {
@@ -1963,12 +1984,12 @@ const server = http.createServer(async (req, res) => {
           bound(day);
           if (!inRange(day)) continue;
           hit = true;
-          const pj = byProject[s.project] = byProject[s.project] || { ...zero(), sessions: 0 };
+          const pj = byProject[s.project] = byProject[s.project] || { ...zeroU(), sessions: 0 };
           for (const [m, u] of Object.entries(models)) {
             add(totals, u);
-            add(byModel[m] = byModel[m] || zero(), u);
+            add(byModel[m] = byModel[m] || zeroU(), u);
             add(pj, u);
-            if (day) add(days[day] = days[day] || zero(), u);
+            if (day) add(days[day] = days[day] || zeroU(), u);
           }
         }
         for (const [day, n] of Object.entries(s.msgsByDay || {})) {
