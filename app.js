@@ -1881,7 +1881,7 @@ async function openUpPreview(name) {
   ov.classList.add('show');
   PV_CUR = 'up:' + name;
   $('#pvname').textContent = name; $('#pvpath').textContent = '文件区';
-  $('#pvsec').style.display = 'none'; // 文件区不脱敏（要能编辑原文）
+  if ($('#pvsec')) $('#pvsec').style.display = 'none'; // 文件区不脱敏（要能编辑原文）
   $('#pved').style.display = 'none';
   $('#pvdl').style.display = '';
   $('#pvdl').onclick = function () {
@@ -2090,7 +2090,7 @@ var PV_CUR = '', PV_PUSHED = false, PV_RAW = false;
 async function openPreview(p, raw) {
   if (p !== PV_CUR) raw = false; // 换文件就回到脱敏态，原文只对当前文件生效
   PV_CUR = p; PV_RAW = !!raw;
-  $('#pvsec').style.display = 'none';
+  if ($('#pvsec')) $('#pvsec').style.display = 'none';
   var ov = $('#pvov'), body = $('#pvbody');
   if (!ov.classList.contains('show')) {
     // 压一个历史状态：手机（尤其安卓壳）按返回键 = 关预览，而不是退出页面
@@ -2108,7 +2108,7 @@ async function openPreview(p, raw) {
   if (PV_CUR !== p || !ov.classList.contains('show')) return; // 已关闭或又点开了别的
   if (j.error) { body.innerHTML = '<div class="empty">' + esc(j.error) + '</div>'; return; }
   var sec = $('#pvsec');
-  if (j.raw || j.redacted) { // 有东西被遮了才露出开关；看原文时开关变红提醒
+  if (sec && (j.raw || j.redacted)) { // 有东西被遮了才露出开关；看原文时开关变红提醒
     sec.style.display = '';
     sec.classList.toggle('raw', !!j.raw);
     sec.textContent = j.raw ? '⚠ 原文 · 点此脱敏' : '🔒 已脱敏 ' + j.redacted + ' 处 · 看原文';
@@ -2129,7 +2129,7 @@ async function openPreview(p, raw) {
 }
 function pvClose() {
   $('#pvov').classList.remove('show'); $('#pvbody').innerHTML = '';
-  $('#pvsec').style.display = 'none'; PV_RAW = false;
+  if ($('#pvsec')) $('#pvsec').style.display = 'none'; PV_RAW = false;
   var wasEdit = String(PV_CUR).slice(0, 5) === 'edit:';
   PV_CUR = ''; PV_ORIG = '';
   $('#pved').style.display = 'none'; $('#pvdl').style.display = 'none';
@@ -2164,9 +2164,11 @@ $('#pvre').onclick = function () { // 重新读取：按来源分发（磁盘路
     openUpPreview(s.slice(5));
   } else openPreview(PV_CUR, PV_RAW);
 };
-$('#pvsec').onclick = function () {
-  if (PV_CUR && !/^(up|edit):/.test(PV_CUR)) openPreview(PV_CUR, !PV_RAW);
-};
+if ($('#pvsec')) {
+  $('#pvsec').onclick = function () {
+    if (PV_CUR && !/^(up|edit):/.test(PV_CUR)) openPreview(PV_CUR, !PV_RAW);
+  };
+}
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape' && $('#pvov').classList.contains('show')) closePreview();
 });
@@ -2402,7 +2404,7 @@ $('#cterm').onclick = function () { // 从会话控制条跳到裸终端画面
   var pn = (TMUX.panes || []).filter(function (x) { return x.id === COMP.target; })[0];
   if (pn) openPane(pn);
 };
-$('#cleanBtn').onclick = function () { setCleanMode(!cleanMode); };
+if ($('#cleanBtn')) $('#cleanBtn').onclick = function () { setCleanMode(!cleanMode); };
 $('#more').onclick = function () { // 手机上展开/收起 收藏·分享·导出·删除
   var on = $('#top').classList.toggle('open');
   $('#more').classList.toggle('on', on);
