@@ -1259,6 +1259,50 @@ function toMarkdown(s, opts) {
 // /api/file 允许预览的扩展名（会话里 Write/Edit 产出的文档类文件；代码文件看工具块就够了）
 const FILE_EXTS = new Set(['.md', '.markdown', '.html', '.htm', '.svg', '.txt', '.json', '.csv', '.log']);
 
+// ---------- 预览脱敏（/api/file 默认开，raw=1 看原文）----------
+// 在服务端做：密钥不出服务器、不进浏览器缓存/截图。宁可多遮一点，留前 4 位方便认出是哪把 key。
+// 顺序有讲究：先整块私钥 → 已知前缀的 token → key=value 赋值 → URL 里的密码。
+const MASK = '••••••';
+function maskTok(s) { return s.length <= 8 ? MASK : s.slice(0, 4) + MASK; }
+const SECRET_TOKENS = [
+  /sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g,         // OpenAI / Anthropic
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b/g,           // GitHub
+  /\bgithub_pat_[A-Za-z0-9_]{40,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}\b/g,                           // GitLab
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,                          // AWS access key id
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,                              // Google API key
+  /\bya29\.[0-9A-Za-z_-]{20,}/g,                             // Google OAuth access token
+  /\bxox[abposr]-[0-9A-Za-z-]{10,}/g,                        // Slack
+  /\bhf_[A-Za-z0-9]{30,}\b/g,                                // HuggingFace
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\b(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{20,}\b/g,        // Stripe
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWT
+];
+// 键名含这些词的赋值：password=xxx / "api_key": "xxx" / export TOKEN='xxx' / secret: xxx
+const SECRET_KV = /((?:^|[^A-Za-z0-9])[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passwd|pwd|access[_-]?key|private[_-]?key|credential|auth[_-]?key|client[_-]?secret)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(["']?)([^\s"',;}{<>]{6,})\2/gi;
+const PLACEHOLDER_RE = /^(?:x+|\*+|•+|\.+|<.*>|\$\{?.*|%.*%|your[_-]?.*|changeme|example.*|null|none|true|false|undefined|process\.env.*|os\.environ.*|env\..*)$/i;
+function redactSecrets(text) {
+  let n = 0;
+  let out = String(text).replace(
+    /-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----[\s\S]*?(?:-----END \1PRIVATE KEY-----|$)/g,
+    (m, k) => { n++; return `-----BEGIN ${k}PRIVATE KEY-----\n${MASK}（已脱敏）\n-----END ${k}PRIVATE KEY-----`; });
+  for (const re of SECRET_TOKENS) out = out.replace(re, (m) => { n++; return maskTok(m); });
+  out = out.replace(SECRET_KV, (m, pre, q, v) => {
+    if (v.includes(MASK) || PLACEHOLDER_RE.test(v)) return m; // 已遮过 / 明显是占位符、变量引用
+    if (/^\d+$/.test(v) && /tokens|count|limit|max|min|size|len|ttl|timeout|expire/i.test(pre)) return m; // input_tokens: 123456 之类计数
+    n++; return pre + q + maskTok(v) + q;
+  });
+  out = out.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s@/]{3,})(@)/gi, (m, a, p, b) => {
+    if (p.includes(MASK)) return m;
+    n++; return a + MASK + b;
+  });
+  out = out.replace(/(\bBearer\s+)([A-Za-z0-9._~+/=-]{16,})/g, (m, a, t) => {
+    if (t.includes(MASK)) return m;
+    n++; return a + maskTok(t);
+  });
+  return { text: out, count: n };
+}
+
 // ---------- 文件区（/api/files*：上传 md/图片 + 在线编辑，仅管理员）----------
 // 与 /api/file 的只读预览不同：这里可写，但只在 files/ 这一个目录里打转——
 // 网页拿不到改盘上任意文件的能力（登录 cookie 泄露也只烧到这个目录）。
@@ -1808,8 +1852,10 @@ const server = http.createServer(async (req, res) => {
         const st = fs.statSync(fp);
         if (!st.isFile()) throw new Error('not a file');
         if (st.size > 5 * 1024 * 1024) { sendJSON(res, { error: '文件太大（>5MB）' }, 413); return; }
+        const raw = fs.readFileSync(fp, 'utf8'), wantRaw = url.searchParams.get('raw') === '1';
+        const red = wantRaw ? { text: raw, count: 0 } : redactSecrets(raw);
         sendJSON(res, { path: fp, ext, size: st.size, mtime: st.mtimeMs,
-          content: fs.readFileSync(fp, 'utf8') });
+          content: red.text, redacted: red.count, raw: wantRaw });
       } catch { sendJSON(res, { error: '读不到文件：' + fp }, 404); }
       return;
     }
@@ -2142,6 +2188,7 @@ module.exports = {
   searchBlobs, indexEntry, toMarkdown,
   refreshIndex, listAll, search, loadSession, deleteSession, summary, INDEX,
   saveIndex, saveBlobs, // 供测试强制落盘（生产走 3s 防抖）
+  redactSecrets, // /api/file 预览脱敏
   stripAnsi, paneState, bindPanes, // tmux 桥接的纯函数
   tmuxPaste, // 往窗格灌文本（括号粘贴），agbridge 复用
   parseMeminfo, parseProcStat, subtreeRss, sysSnapshot, // 服务器状态
@@ -2463,6 +2510,8 @@ mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px}
 .tbtn.danger:hover{border-color:var(--danger);background:var(--danger-soft)}
 #fav.on{color:var(--accent);border-color:var(--accent-ring);background:var(--accent-soft)}
 #fav.on svg{fill:currentColor}
+#cleanBtn.on{color:var(--accent);border-color:var(--accent-ring);background:var(--accent-soft)}
+#cleanBtn.on svg{fill:currentColor}
 .robadge{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent-ring);
   border-radius:999px;padding:1px 8px;font-size:11px;font-weight:600}
 #favnote{margin-top:8px;width:min(440px,100%);padding:6px 10px;border:1px solid var(--line);
@@ -2523,6 +2572,10 @@ details.think{background:var(--think);border-color:var(--think-line);border-left
 details.tool{background:var(--tool);border-color:var(--tool-line);border-left:3px solid var(--line-strong)}
 details.tool.terr{background:var(--danger-soft);border-color:rgba(201,59,59,.28);border-left-color:var(--danger)}
 details.pack{background:var(--accent-soft);border-color:var(--accent-ring);border-left:3px solid var(--accent)}
+/* 一键过滤工具调用与思考，只留正文输出 */
+#conv.clean details.tool,#conv.clean details.think,#conv.clean .msg.no-text{display:none}
+#conv.clean .bubble>.block.md{margin-top:0}
+#conv.clean .bubble>.block.md~.block.md{margin-top:10px}
 details summary{cursor:pointer;padding:7px 11px;font-size:12px;color:var(--ink-2);user-select:none;
   list-style:none;display:flex;align-items:center;gap:6px;min-width:0;transition:background .12s}
 details summary:hover{background:rgba(127,127,127,.06)}
@@ -2736,6 +2789,7 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
   border-radius:8px;height:30px;padding:0 10px;cursor:pointer;font-size:12px;font-weight:520;
   display:inline-flex;align-items:center;gap:5px;transition:border-color .15s,background .15s}
 #pvov .pvbar button:hover{border-color:var(--accent);background:var(--field)}
+#pvov .pvbar #pvsec.raw{border-color:var(--danger,#d33);color:var(--danger,#d33)}
 #pvov .pvbody{flex:1;overflow:auto;padding:20px 24px}
 #pvov .pvbody .mdbody{max-height:none;max-width:840px;margin:0 auto;background:var(--panel);
   border:1px solid var(--line);border-radius:14px;padding:22px 26px;box-shadow:var(--shadow-xs)}
@@ -2949,6 +3003,7 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
     <button id="more" title="更多操作" aria-label="更多操作"><svg class="ico" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
     <div class="tbtns">
       <button id="ckill" class="tbtn danger" style="display:none" title="关闭这个会话对应的 tmux 窗格（其中的 CLI 进程会被终止）"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg><span>关 tmux</span></button>
+      <button id="cleanBtn" class="tbtn" title="隐藏工具调用与思考，只看对话输出" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg><span>只看输出</span></button>
       <button id="fav" class="tbtn" title="收藏"><svg class="ico" viewBox="0 0 24 24"><polygon points="12 3 14.9 8.9 21.4 9.8 16.7 14.4 17.8 20.9 12 17.8 6.2 20.9 7.3 14.4 2.6 9.8 9.1 8.9 12 3"/></svg><span>收藏</span></button>
       <button id="share" class="tbtn" title="生成 7 天有效的只读分享链接"><svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/></svg><span>分享</span></button>
       <span class="ddwrap"><button id="exp" class="tbtn" title="导出为 Markdown"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg><span>导出</span></button>
@@ -2991,6 +3046,7 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
     <div class="pvbar"><b id="pvname"></b><span class="mono" id="pvpath"></span>
       <button id="pved" title="编辑" style="display:none"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg><span>编辑</span></button>
       <button id="pvdl" title="下载" aria-label="下载" style="display:none"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg></button>
+      <button id="pvsec" title="预览默认对密钥/密码脱敏，点击切换原文" style="display:none"></button>
       <button id="pvre" title="重新从磁盘读取" aria-label="重新读取"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><polyline points="21 3 21 9 15 9"/></svg></button>
       <button id="pvx" title="关闭（Esc）" aria-label="关闭"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button></div>
     <div class="pvbody" id="pvbody"></div>

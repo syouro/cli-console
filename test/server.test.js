@@ -238,4 +238,30 @@ test('safeUpName：文件区文件名白名单（防穿越 / 限扩展名）', (
   assert.equal(S.safeUpName(''), null);
 });
 
+test('redactSecrets: 已知 token / 赋值 / URL 密码 / 私钥块，放过占位符', () => {
+  const src = [
+    'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+    '"password": "hunter2hunter2"',
+    'token: ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+    'export AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP',
+    'db = postgres://admin:s3cretPass@db.local:5432/x',
+    'Authorization: Bearer abcdefghijklmnop1234567890',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nxyz\n-----END RSA PRIVATE KEY-----',
+    'api_key = "your_api_key_here"',
+    'secret: ${SECRET}',
+    'tokens 统计：1234567（不是密钥）',
+  ].join('\n');
+  const r = S.redactSecrets(src);
+  for (const leak of ['abcdefghijklmnopqrstuvwxyz123456', 'hunter2hunter2', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+    'AKIAABCDEFGHIJKLMNOP', 's3cretPass', 'abcdefghijklmnop1234567890', 'MIIEow']) {
+    assert.ok(!r.text.includes(leak), '泄露：' + leak);
+  }
+  assert.ok(r.text.includes('your_api_key_here'));
+  assert.ok(r.text.includes('${SECRET}'));
+  assert.ok(r.text.includes('1234567'));
+  assert.ok(r.text.includes('sk-p••••••')); // 留前 4 位便于辨认
+  assert.ok(r.count >= 7);
+  assert.equal(S.redactSecrets('普通文本 nothing here').count, 0);
+});
+
 test.after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* */ } });
