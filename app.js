@@ -1442,11 +1442,7 @@ function ccShowToast(msg) {
     HUMAN_UNREAD = 0;
     if (view.mode !== 'term') await openTermList();
     var wrap = $('.ccwrap');
-    if (wrap && window.matchMedia('(max-width:900px)').matches) {
-      CC.mtab = 'feed';
-      wrap.dataset.mtab = 'feed';
-      wrap.querySelectorAll('.cc-mtabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.mt === 'feed'); });
-    }
+    if (wrap && window.matchMedia('(max-width:900px)').matches) ccSetMobileTab('feed');
     var card = document.querySelector('.cc-log[data-lid="' + String(msg.id || '').replace(/"/g, '\\"') + '"]');
     if (card) {
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1704,8 +1700,36 @@ var CC = {
   filter: '', onlyAsk: false, onlyHuman: false,
   collapsed: {}, expandedLogs: {},
   ov: null, logs: [], logsMeta: {}, sys: null,
-  policyDirty: false,
+  policyDirty: false, roomSig: '', polMsg: null, roomMsg: null,
 };
+function ccRoomSig(ov) {
+  var pol = (ov && ov.local && ov.local.policy) || null;
+  var r = (ov && ov.room) || null;
+  return JSON.stringify({
+    pol: pol,
+    room: r ? {
+      joined: !!r.joined, online: !!r.online, address: r.address || '',
+      name: r.name || '', machineId: r.machineId || '', error: r.error || '',
+      roomCode: r.roomCode || '', suggestedHost: r.suggestedHost || '', relayPort: r.relayPort || 7432,
+    } : null,
+  });
+}
+function ccSyncFeedLayout() {
+  var conv = $('#conv');
+  if (!conv) return;
+  conv.classList.toggle('cc-feed-mode', !!(view && view.mode === 'term' && CC.mtab === 'feed'));
+}
+function ccSetMobileTab(tab) {
+  CC.mtab = tab;
+  var wrap = $('.ccwrap');
+  if (wrap) {
+    wrap.dataset.mtab = tab;
+    wrap.querySelectorAll('.cc-mtabs button').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.mt === tab);
+    });
+  }
+  ccSyncFeedLayout();
+}
 function ccAckMap() {
   try { return JSON.parse(localStorage.getItem('chv-ack-stop') || '{}') || {}; } catch (e) { return {}; }
 }
@@ -1978,7 +2002,8 @@ function ccRoomPanelHTML(ov) {
     '<label class="cc-chk"><input type="checkbox" id="polLogs"' + (pol.logs ? ' checked' : '') + '>' +
     '<span>共享本机通信记录<small>允许房间总控台汇总本机的 agbridge 消息流</small></span></label>' +
     '</div><div class="cc-row"><button id="ccSavePol" class="primary">保存并生效</button>' +
-    '<span id="ccPolMsg" class="cc-note" style="margin:0">修改后自动热加载（≤5 秒同步至房间）</span></div></div>';
+    '<span id="ccPolMsg" class="cc-note' + (CC.polMsg && CC.polMsg.cls ? ' ' + CC.polMsg.cls : '') +
+    '" style="margin:0">' + esc(CC.polMsg ? CC.polMsg.text : '修改后自动热加载（≤5 秒同步至房间）') + '</span></div></div>';
 
   var right = '<div><h4>跨机房间（agbridge TLS 群组）</h4>';
   if (room.joined) {
@@ -1993,16 +2018,17 @@ function ccRoomPanelHTML(ov) {
       '<button id="ccRoomLeave" class="danger">退出房间</button></div></div>';
   }
   right += '<div class="cc-subbox"><b>' + (room.joined ? '切换 / 加入其他房间' : '加入已有房间') + '</b>' +
-    '<div class="cc-row"><input id="ccJoinCode" style="flex:2;min-width:180px" placeholder="粘贴房间码（地址:端口#加入码）" autocomplete="off">' +
-    '<input id="ccJoinName" style="flex:1;min-width:100px" value="' + esc(room.name || '') + '" placeholder="本机名称" autocomplete="off">' +
+    '<div class="cc-row"><input id="ccJoinCode" style="flex:2 1 160px;min-width:0" placeholder="粘贴房间码（地址:端口#加入码）" autocomplete="off">' +
+    '<input id="ccJoinName" style="flex:1 1 110px;min-width:0" value="' + esc(room.name || '') + '" placeholder="本机名称" autocomplete="off">' +
     '<button id="ccJoinBtn" class="primary">加入房间</button></div></div>' +
     '<div class="cc-subbox"><b>在本机创建新房间（起中转服务）</b>' +
-    '<div class="cc-row"><input id="ccHostIp" style="flex:1.4;min-width:120px" value="' + esc(room.suggestedHost || '127.0.0.1') + '" placeholder="对外可达 IP（如 Tailscale IP）">' +
-    '<input id="ccHostPort" style="width:76px" value="' + esc(String(room.relayPort || 7432)) + '" placeholder="端口">' +
-    '<input id="ccHostName" style="flex:1;min-width:96px" value="' + esc(room.name || '') + '" placeholder="本机名称">' +
+    '<div class="cc-row"><input id="ccHostIp" style="flex:1.4 1 130px;min-width:0" value="' + esc(room.suggestedHost || '127.0.0.1') + '" placeholder="对外可达 IP（如 Tailscale IP）">' +
+    '<input id="ccHostPort" style="width:76px;flex:0 0 76px" value="' + esc(String(room.relayPort || 7432)) + '" placeholder="端口">' +
+    '<input id="ccHostName" style="flex:1 1 100px;min-width:0" value="' + esc(room.name || '') + '" placeholder="本机名称">' +
     '<button id="ccCreateRoom">创建房间</button></div>' +
     '<div class="cc-note">其他机器在 cli-console 终端页粘贴生成的房间码加入后，即可互相看到终端与通信</div></div>' +
-    '<div id="ccRoomMsg" class="cc-note"></div></div>';
+    '<div id="ccRoomMsg" class="cc-note' + (CC.roomMsg && CC.roomMsg.cls ? ' ' + CC.roomMsg.cls : '') + '">' +
+    esc(CC.roomMsg ? CC.roomMsg.text : '') + '</div></div>';
   return '<div class="cc-panel-grid">' + left + right + '</div>';
 }
 function ccNewBoxHTML(ov) {
@@ -2159,11 +2185,7 @@ function ccBindDynamicEvents() {
 }
 function ccPrefillSend(to, kind, re) {
   var wrap = $('.ccwrap');
-  if (wrap && window.matchMedia('(max-width:900px)').matches) {
-    CC.mtab = 'feed';
-    wrap.dataset.mtab = 'feed';
-    wrap.querySelectorAll('.cc-mtabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.mt === 'feed'); });
-  }
+  if (wrap && window.matchMedia('(max-width:900px)').matches) ccSetMobileTab('feed');
   var sel = $('#ccSendTo'), custom = $('#ccSendToCustom'), kSel = $('#ccSendKind'), reIn = $('#ccSendRe'), body = $('#ccSendBody');
   if (sel) {
     var matched = false;
@@ -2181,6 +2203,16 @@ function ccPrefillSend(to, kind, re) {
   if (body) body.focus();
 }
 function ccBindRoomEvents() {
+  var setPolMsg = function (cls, text) {
+    CC.polMsg = text ? { cls: cls, text: text } : null;
+    var msg = $('#ccPolMsg');
+    if (msg) { msg.className = 'cc-note' + (cls ? ' ' + cls : ''); msg.textContent = text; }
+  };
+  var setRoomMsg = function (cls, text) {
+    CC.roomMsg = text ? { cls: cls, text: text } : null;
+    var msg = $('#ccRoomMsg');
+    if (msg) { msg.className = 'cc-note' + (cls ? ' ' + cls : ''); msg.textContent = text; }
+  };
   var savePol = $('#ccSavePol');
   if (savePol) {
     ['#polApprove', '#polControl', '#polManage', '#polLogs'].forEach(function (id) {
@@ -2189,7 +2221,7 @@ function ccBindRoomEvents() {
     });
     savePol.onclick = async function () {
       savePol.disabled = true;
-      var msg = $('#ccPolMsg');
+      setPolMsg('', '保存中…');
       try {
         var r = await fetch('api/console/policy', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2201,10 +2233,12 @@ function ccBindRoomEvents() {
           })
         });
         var j = await r.json().catch(function () { return {}; });
-        if (!j.ok) { if (msg) { msg.className = 'cc-note err'; msg.textContent = '保存失败：' + (j.error || r.status); } return; }
+        if (!j.ok) { setPolMsg('err', '保存失败：' + (j.error || r.status)); return; }
         CC.policyDirty = false;
-        if (msg) { msg.className = 'cc-note ok'; msg.textContent = '✓ 已保存，跨机权限几秒内自动生效'; }
+        setPolMsg('ok', '✓ 已保存，跨机权限几秒内自动生效');
         refreshConsoleData(true);
+      } catch (e) {
+        setPolMsg('err', '保存失败：' + (e && e.message ? e.message : e));
       } finally { savePol.disabled = false; }
     };
   }
@@ -2213,16 +2247,16 @@ function ccBindRoomEvents() {
     copyBtn.onclick = function () {
       var code = $('#ccRoomCode') && $('#ccRoomCode').textContent;
       if (!code) return;
-      navigator.clipboard && navigator.clipboard.writeText(code).then(function () {
+      copyMessageText(code).then(function () {
+        if (!copyBtn.isConnected) return;
         copyBtn.textContent = '已复制 ✓';
-        setTimeout(function () { copyBtn.textContent = '复制房间码'; }, 1500);
-      }).catch(function () { prompt('复制房间码：', code); });
+        setTimeout(function () { if (copyBtn.isConnected) copyBtn.textContent = '复制房间码'; }, 1500);
+      }).catch(function () { window.prompt('复制房间码：', code); });
     };
   }
   var roomAction = async function (payload, btn, okText) {
     if (btn) btn.disabled = true;
-    var msg = $('#ccRoomMsg');
-    if (msg) { msg.className = 'cc-note'; msg.textContent = '处理中…'; }
+    setRoomMsg('', '处理中…');
     try {
       var r = await fetch('api/console/room', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2230,14 +2264,17 @@ function ccBindRoomEvents() {
       });
       var j = await r.json().catch(function () { return {}; });
       if (!j.ok) {
-        if (msg) { msg.className = 'cc-note err'; msg.textContent = '失败：' + (j.error || r.status); }
+        setRoomMsg('err', '失败：' + (j.error || r.status));
         return false;
       }
-      if (msg) { msg.className = 'cc-note ok'; msg.textContent = okText; }
+      setRoomMsg('ok', okText);
       CC.policyDirty = false;
       await refreshConsoleData(true);
       return true;
-    } finally { if (btn) btn.disabled = false; }
+    } catch (e) {
+      setRoomMsg('err', '失败：' + (e && e.message ? e.message : e));
+      return false;
+    } finally { if (btn && btn.isConnected) btn.disabled = false; }
   };
   var createBtn = $('#ccCreateRoom');
   if (createBtn) {
@@ -2253,9 +2290,11 @@ function ccBindRoomEvents() {
   var joinBtn = $('#ccJoinBtn');
   if (joinBtn) {
     joinBtn.onclick = function () {
+      var code = $('#ccJoinCode').value.trim();
+      if (!code) { setRoomMsg('err', '请先粘贴房间码'); return; }
       roomAction({
         action: 'join',
-        roomCode: $('#ccJoinCode').value.trim(),
+        roomCode: code,
         name: $('#ccJoinName').value.trim(),
       }, joinBtn, '✓ 已加入房间并上线');
     };
@@ -2272,12 +2311,22 @@ function ccBindRoomEvents() {
     };
   }
 }
+function ccSyncLogTopBtn() {
+  var el = $('#ccLogs'), btn = $('#ccLogTop');
+  if (el && btn) btn.style.display = el.scrollTop > 180 ? '' : 'none';
+}
 function ccRenderLogs() {
   var el = $('#ccLogs');
   if (!el) return;
-  el.innerHTML = ccLogsHTML(CC.logs, CC.logsMeta);
+  var nextHTML = ccLogsHTML(CC.logs, CC.logsMeta);
   var mtFeed = $('.cc-mtabs button[data-mt="feed"]');
   if (mtFeed) mtFeed.textContent = '通信流' + (CC.logs.length ? ' (' + CC.logs.length + ')' : '');
+  if (el._lastHTML === nextHTML) { ccSyncLogTopBtn(); return; }
+  var prevScroll = el.scrollTop;
+  el.innerHTML = nextHTML;
+  el._lastHTML = nextHTML;
+  if (prevScroll > 0) el.scrollTop = prevScroll;
+  ccSyncLogTopBtn();
   ccBindDynamicEvents();
 }
 function ccSyncTargetSelect() {
@@ -2319,8 +2368,11 @@ function ccRenderDynamic() {
   updateTermBadge((CC.ov.pendingApprovals || []).length);
   ccSyncTargetSelect();
   ccRenderLogs();
+  ccBindDynamicEvents();
   var roomPanel = $('#ccRoomPanel');
-  if (roomPanel && !CC.policyDirty && !roomPanel.contains(document.activeElement)) {
+  var sig = ccRoomSig(CC.ov);
+  if (roomPanel && sig !== CC.roomSig && !CC.policyDirty && !roomPanel.contains(document.activeElement)) {
+    CC.roomSig = sig;
     roomPanel.innerHTML = ccRoomPanelHTML(CC.ov);
     ccBindRoomEvents();
   }
@@ -2366,7 +2418,7 @@ async function openTermList() {
   current = null; view.mode = 'term'; syncNavBtns(); clearTimeout(liveTimer);
   stopPane(); hideComposer();
   $('#top').style.display = 'none'; $('#chains').style.display = 'none'; hideUdetail(); hideHits();
-  CC.policyDirty = false;
+  CC.policyDirty = false; CC.polMsg = null; CC.roomMsg = null;
   var [ov, lg, sys] = await Promise.all([
     fetch('api/console/overview').then(function (r) { return r.ok ? r.json() : { enabled: false }; }).catch(function () { return { enabled: false }; }),
     fetch('api/console/logs?limit=150').then(function (r) { return r.ok ? r.json() : { entries: [] }; }).catch(function () { return { entries: [] }; }),
@@ -2377,7 +2429,7 @@ async function openTermList() {
     $('#conv').innerHTML = '<div class="empty"><b>tmux 控制台未开启</b>需管理员身份且服务端开启 tmux 桥接</div>';
     return;
   }
-  CC.ov = ov; CC.logs = lg.entries || []; CC.logsMeta = lg; CC.sys = sys;
+  CC.ov = ov; CC.logs = lg.entries || []; CC.logsMeta = lg; CC.sys = sys; CC.roomSig = ccRoomSig(ov);
   HUMAN_UNREAD = 0;
   TMUX = { enabled: true, panes: ov.local.panes || [], loaded: true };
   ccProcessHumanInbox(ov.humanInbox || []);
@@ -2405,7 +2457,8 @@ async function openTermList() {
     '<input id="ccLogFilter" value="' + esc(CC.filter) + '" placeholder="筛选机器 / agent…" style="flex:1;min-width:100px;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:4px 8px;font-size:12px">' +
     '<label class="chk"><input type="checkbox" id="ccOnlyHuman"' + (CC.onlyHuman ? ' checked' : '') + '>发给我</label>' +
     '<label class="chk"><input type="checkbox" id="ccOnlyAsk"' + (CC.onlyAsk ? ' checked' : '') + '>仅 ask</label></div>' +
-    '<div class="cc-logs" id="ccLogs"></div>' +
+    '<div class="cc-logs-wrap"><div class="cc-logs" id="ccLogs"></div>' +
+    '<button id="ccLogTop" class="cc-log-top" style="display:none" title="回到顶部">↑ 顶部</button></div>' +
     '<div class="cc-send"><div class="cc-send-row">' +
     '<select id="ccSendTo" style="flex:1.4;min-width:140px"></select>' +
     '<input id="ccSendToCustom" placeholder="如 lab/codex" style="display:none;flex:1;min-width:110px">' +
@@ -2413,15 +2466,21 @@ async function openTermList() {
     '<input id="ccSendRe" placeholder="回复编号" style="display:none;width:112px">' +
     '</div><textarea id="ccSendBody" placeholder="以 human 身份给选定 agent 发消息（对方回复将直达本总控台并弹窗提醒，Ctrl+Enter 发送）…"></textarea>' +
     '<div class="cc-send-row" style="justify-content:space-between"><span id="ccSendMsg" class="cc-note" style="margin:0"></span>' +
-    '<button id="ccSendBtn" class="primary" style="border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;padding:6px 14px;font-size:12px;font-weight:600;cursor:pointer">发送消息</button></div>' +
+    '<button id="ccSendBtn" class="primary">发送消息</button></div>' +
     '</div></div></div></div>';
 
   var conv = $('#conv');
   conv.innerHTML = h; conv.scrollTop = 0;
+  ccSyncFeedLayout();
 
   $('#trefresh').onclick = function () { refreshConsoleData(true); };
   $('#ccToggleNew').onclick = function () {
-    CC.showNew = !CC.showNew;
+    if (window.matchMedia('(max-width:900px)').matches && CC.mtab !== 'overview') {
+      ccSetMobileTab('overview');
+      CC.showNew = true;
+    } else {
+      CC.showNew = !CC.showNew;
+    }
     $('#ccNewBox').style.display = CC.showNew ? '' : 'none';
   };
   $('#ccToggleRoom').onclick = function () {
@@ -2430,12 +2489,13 @@ async function openTermList() {
     $('#ccToggleRoom').classList.toggle('primary', CC.showRoom);
   };
   conv.querySelectorAll('.cc-mtabs button').forEach(function (b) {
-    b.onclick = function () {
-      CC.mtab = b.dataset.mt;
-      $('.ccwrap').dataset.mtab = CC.mtab;
-      conv.querySelectorAll('.cc-mtabs button').forEach(function (x) { x.classList.toggle('on', x === b); });
-    };
+    b.onclick = function () { ccSetMobileTab(b.dataset.mt); };
   });
+  var ccLogsEl = $('#ccLogs'), ccLogTopBtn = $('#ccLogTop');
+  if (ccLogsEl) ccLogsEl.addEventListener('scroll', ccSyncLogTopBtn, { passive: true });
+  if (ccLogTopBtn) ccLogTopBtn.onclick = function () {
+    if (ccLogsEl) ccLogsEl.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   $('#tcreate').onclick = async function () {
     var b = $('#tcreate'); b.disabled = true; b.textContent = '启动中…';
     try {
@@ -2824,6 +2884,7 @@ function syncNavBtns() {
   if (tb) tb.classList.toggle('on', m === 'term' || m === 'pane');
   if (fb) fb.classList.toggle('on', m === 'files');
   if (sb) sb.classList.toggle('on', m === 'stats');
+  ccSyncFeedLayout();
 }
 
 // ---------- 数据源切换（Claude / Codex / Agy 各自一页） ----------
