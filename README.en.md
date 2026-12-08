@@ -72,10 +72,14 @@ pm2 restart cli-console   # after pulling updates
 Enable with `"tmux": true` in `config.json` or `TMUX_UI=1`. Admin users can interact with running Claude Code / Codex / agy sessions directly in the browser:
 
 - **Session composer bar** — Automatically binds or matches the session's tmux pane so you can send messages or paste uploaded image/file paths directly to the running CLI. Permission and choice prompts are parsed into **native buttons** for one-tap responses. Shows busy state, <kbd>Esc</kbd> to interrupt, and <kbd>⇧⇥</kbd> to cycle permission modes (with the current mode shown on the button). Combined with live tracking, this gives you a full mobile remote console.
-- **▣ tmux console** — Lists all tmux panes and opens any pane's raw ANSI terminal (1.5 s polling, auto-sized to mobile screens) as a fallback, reusing the same composer bar underneath. The top status bar monitors server memory, load, disk usage, and estimates how many additional agents fit in available RAM.
-- **Create / kill sessions from the web** — Launch new tmux sessions right from the browser: choose a working directory (with autocomplete from session history) and an optional startup command (`claude`, `codex`, `agy`). Startup commands fall back to a shell on exit so the session stays alive; pane cards have a confirmed ✕ close action.
+- **▣ Control Center (Approvals + Card Tree + Bridge Feed)** —
+  - **Pending approvals banner**: Aggregates permission prompts and choice menus (`menu`) across local and remote room machines into one top queue with clickable option buttons; shows a badge counter on the sidebar terminal button.
+  - **Machine card tree & state tracking**: Collapsible per-machine cards showing live `busy / menu / idle` status and elapsed duration (cold-start local panes fall back to bound session file `mtime`; newly stopped `busy → idle` panes highlight with a dismissible badge), quick jumps to raw terminal, bound conversation history, or messaging.
+  - **Unified bridge feed**: Merges local and authorized remote `agbridge` logs deduplicated by `#id`, with filtering, `re=` jump links, status badges, and an inline composer to message or reply as `human`.
+  - **Desktop & mobile responsive**: Side-by-side split view on desktop; single-column swipeable `Overview / Feed / Room & Permissions` tabs on mobile.
+  - **Session creation & resource bar**: Launch/stop sessions locally or on authorized remote machines; monitors local memory, load, disk, and estimated remaining agent capacity.
 
-> **Security note**: `/api/tmux*` routes are restricted to logged-in admin sessions (share tokens and read-only sub-accounts are rejected), named keys are whitelisted, and the feature is off by default. Because it effectively grants remote command execution, use a strong password and serve over HTTPS.
+> **Security note**: `/api/tmux*` and `/api/console/*` routes are restricted to logged-in admin sessions (share tokens and read-only sub-accounts are rejected), named keys are whitelisted, and the feature is off by default. Because it effectively grants remote command execution, use a strong password and serve over HTTPS.
 
 ---
 
@@ -137,7 +141,7 @@ agbridge send lab/%3 note "Build finished"
 
 ### Start and stop agents on a target machine
 
-Run `agbridge up --allow-manage` on the target host to allow online group members to manage `agbridge` sessions:
+Run `agbridge up --allow-manage` on the target host (or tick **Allow remote session start/stop** in the web UI's **Room & Permissions** panel) to allow online group members to manage `agbridge` sessions:
 
 ```bash
 agbridge start lab/review codex '/srv/my project'
@@ -147,6 +151,21 @@ agbridge stop lab/review                         # close the session after the r
 
 - `start` opens a detached tmux session in the target directory, launches `claude`, `codex`, or `agy` (must be on the target `up` process's `PATH`), and prints the pane address. Use an absolute path or quote `'~/project'` to resolve against the target home directory.
 - `stop` closes a session created via `agbridge start`. You can use a machine ID instead of its name, or omit `lab/` for local sessions.
+
+### Web UI Rooms, Per-Machine Permissions & Multi-Machine Upgrade
+
+You can manage cross-machine rooms and permissions directly from **Control Center → Room & Permissions**:
+
+- **Create / Join a room**: Create a room on a reachable host to start an embedded TLS-PSK relay and copy a single room code (`host:port#joinCode`). Paste it on other machines to join and connect automatically (coexists cleanly with standalone `pm2` / tmux `agbridge up` processes).
+- **Hot-reloaded local permissions**: Tick checkboxes per machine, saved to `~/.agent-bridge/policy.json` (`0600`) and hot-reloaded within ~5 seconds without restarting:
+  - `approve`: Allow remote peers to click choices on active `menu` prompts (verifies foreground agent process + expected question before sending keys).
+  - `control`: Allow remote peers to view raw terminal output and send text/keys.
+  - `manage`: Allow remote peers to start/stop agent sessions (integrated with `--allow-manage`).
+  - `logs`: Share local `agbridge` message logs with the room's unified feed (enabled by default).
+- **Upgrading an existing multi-machine deployment** (backward-compatible with older nodes):
+  1. **Relay host**: `git pull` and restart `agbridge relay`.
+  2. **Each participant host**: `git pull` and restart `agbridge` and `cli-console` (e.g., `git pull && pm2 restart agbridge cli-console`).
+  3. Open **Control Center → Room & Permissions** on each host, tick the desired remote permissions, and save.
 
 ### Firekeeper mailboxes
 

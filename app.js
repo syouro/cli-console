@@ -1287,7 +1287,9 @@ async function loadTmux() {
   try { TMUX = await (await fetch('api/tmux')).json(); }
   catch (e) { TMUX = { enabled: false, panes: [] }; }
   TMUX.loaded = true;
-  $('#termBtn').style.display = TMUX.enabled ? '' : 'none';
+  var tb = $('#termBtn');
+  if (tb) tb.style.display = TMUX.enabled ? '' : 'none';
+  if (TMUX.enabled && !SHARE && !badgeTimer) pollTermBadge();
   return TMUX;
 }
 
@@ -1390,23 +1392,52 @@ function termCellCSS() {
 }
 
 // ---- 控制条（会话视图与终端视图共用底部 #composer）----
-var COMP = { target: null, mode: null, sig: '' }; // mode: 'session' | 'pane'
-var cstateTimer = null, paneTimer = null;
-function paneLabel(pn) { return pn.session + ':' + pn.win + '.' + pn.paneIdx; }
+var COMP = { target: null, host: '', hostName: '', mode: null, sig: '' }; // mode: 'session' | 'pane'
+var cstateTimer = null, paneTimer = null, badgeTimer = null;
+function paneLabel(pn) {
+  return pn.win !== undefined ? (pn.session + ':' + pn.win + '.' + pn.paneIdx) : (pn.session + ' (' + pn.id + ')');
+}
+function updateTermBadge(count) {
+  var btn = $('#termBtn');
+  if (!btn) return;
+  var b = btn.querySelector('.tbadge');
+  if (count > 0) {
+    if (!b) { b = document.createElement('span'); b.className = 'tbadge'; btn.appendChild(b); }
+    b.textContent = count > 99 ? '99+' : String(count);
+    btn.title = '总控台（' + count + ' 项待审批）';
+  } else {
+    if (b) b.remove();
+    btn.title = '总控台 / tmux 控制台';
+  }
+}
+async function pollTermBadge() {
+  clearTimeout(badgeTimer);
+  if (!TMUX.enabled || SHARE) return;
+  if (!document.hidden && view.mode !== 'term') {
+    try {
+      var r = await fetch('api/console/overview');
+      if (r.ok) {
+        var ov = await r.json();
+        updateTermBadge((ov.pendingApprovals || []).length);
+      }
+    } catch (e) { /* 静默重试 */ }
+  }
+  badgeTimer = setTimeout(pollTermBadge, 15000);
+}
 // 窗格上后端认出的会话（sid）与当前打开的会话是否同一条
 function paneIsSession(pn, data) {
   return !!(pn && data && pn.sid && pn.sid === data.id && (pn.ssrc || 'claude') === (data.src || 'claude'));
 }
 // opts（会话视图）：{ data, cands }——cands 是所有可选窗格，多于一个时给下拉让用户改绑
 function showComposer(pn, mode, opts) {
-  COMP = { target: pn.id, mode: mode, sig: '' };
   opts = opts || {};
+  COMP = { target: pn.id, host: opts.host || '', hostName: opts.hostName || '', mode: mode, sig: '' };
   $('#composer').classList.add('show');
   $('#cterm').style.display = mode === 'pane' ? 'none' : '';
   $('#ckill').style.display = mode === 'session' ? '' : 'none'; // 会话头部的「关 tmux」
   var tg = $('#ctarget'), cands = opts.cands || [], exact = paneIsSession(pn, opts.data);
   var desc = function (c) {
-    return paneLabel(c) + ' · ' + c.cmd + ' · ' + c.cwd +
+    return paneLabel(c) + ' · ' + (c.cmd || c.agent || '') + ' · ' + (c.cwd || '') +
       (paneIsSession(c, opts.data) ? ' · ✓ 本会话' : c.sid ? ' · 别的会话' : '');
   };
   if (mode === 'session' && cands.length > 1) {
@@ -1422,14 +1453,15 @@ function showComposer(pn, mode, opts) {
       showComposer(c, mode, opts);
     };
   } else {
-    tg.textContent = '→ tmux ' + desc(pn) + (mode === 'session' && !exact && !pn.sid ? '（按目录猜的）' : '');
+    tg.textContent = (COMP.host ? ('→ 远端 ' + (COMP.hostName || COMP.host) + ' · ') : '→ tmux ') +
+      desc(pn) + (mode === 'session' && !exact && !pn.sid ? '（按目录猜的）' : '');
   }
   $('#cstate').innerHTML = '';
   if (mode === 'session') schedCState(400);
 }
 function paneKey(data) { return 'chv-pane:' + (data.src || 'claude') + ':' + data.id; }
 function hideComposer() {
-  COMP = { target: null, mode: null, sig: '' };
+  COMP = { target: null, host: '', hostName: '', mode: null, sig: '' };
   clearTimeout(cstateTimer);
   $('#composer').classList.remove('show');
   $('#ckill').style.display = 'none';
@@ -1493,8 +1525,13 @@ function updateCState(st) {
 async function sendTmux(payload) {
   if (!COMP.target) return;
   payload.t = COMP.target;
+  var url = 'api/tmux/send';
+  if (COMP.host) {
+    payload.host = COMP.host;
+    url = 'api/console/remote/input';
+  }
   try {
-    var r = await fetch('api/tmux/send', {
+    var r = await fetch(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
@@ -1507,8 +1544,8 @@ async function sendTmux(payload) {
       paneHold = 0; panePend = ''; // 发了命令就是想看结果：解除冻结、跳回底部
       var scr = $('#termscr');
       if (scr) { scr.scrollTop = scr.scrollHeight; $('#tresume').style.display = 'none'; }
-      var pt = COMP.target;
-      paneTimer = setTimeout(function () { pollPane(pt); }, 300);
+      var pt = COMP.target, ph = COMP.host;
+      paneTimer = setTimeout(function () { pollPane(pt, ph); }, 300);
     }
   } catch (e) { alert('发送失败：' + e); }
 }
@@ -1578,78 +1615,387 @@ async function fetchSys() {
     return await r.json();
   } catch (e) { return null; }
 }
-// 状态条轮询（复用 paneTimer：切走视图时 stopPane 顺带清掉）
-async function pollSys() {
-  if (view.mode !== 'term') return;
-  if (!document.hidden) {
-    var sys = await fetchSys();
-    var el = $('#sysbar');
-    if (view.mode === 'term' && el && sys && sys.mem) el.outerHTML = sysBarHTML(sys);
-  }
-  if (view.mode === 'term') paneTimer = setTimeout(pollSys, 10000);
+// ---- 总控台（多终端审批 / 卡片树 / 全网通信流 / 房间与权限）----
+var CC = {
+  mtab: 'overview', showRoom: false, showNew: false,
+  filter: '', onlyAsk: false,
+  collapsed: {}, expandedLogs: {},
+  ov: null, logs: [], logsMeta: {}, sys: null,
+  policyDirty: false,
+};
+function ccAckMap() {
+  try { return JSON.parse(localStorage.getItem('chv-ack-stop') || '{}') || {}; } catch (e) { return {}; }
 }
-async function openTermList() {
-  current = null; view.mode = 'term'; syncNavBtns(); clearTimeout(liveTimer);
-  stopPane(); hideComposer();
-  $('#top').style.display = 'none'; $('#chains').style.display = 'none'; hideUdetail(); hideHits();
-  await loadTmux();
-  if (view.mode !== 'term') return;
-  var sys = TMUX.enabled ? await fetchSys() : null;
-  if (view.mode !== 'term') return;
-  var panes = TMUX.panes || [];
-  var h = '<div class="wrap"><div class="termbar"><b>tmux 窗格</b><span>' + panes.length +
-    ' 个活跃</span><button id="trefresh">刷新</button></div>';
-  // 服务器状态条；拉不到时留个隐形占位，轮询恢复后还能原地补上
-  h += sysBarHTML(sys) || '<div id="sysbar" style="display:none"></div>';
-  // 新建会话：目录输入带历史会话 cwd 的联想
+function ccIsAck(key) { return !!ccAckMap()[key]; }
+function ccAck(key) {
+  try {
+    var m = ccAckMap();
+    m[key] = Date.now();
+    var ks = Object.keys(m);
+    if (ks.length > 100) {
+      ks.sort(function (a, b) { return m[a] - m[b]; }).slice(0, ks.length - 80).forEach(function (k) { delete m[k]; });
+    }
+    localStorage.setItem('chv-ack-stop', JSON.stringify(m));
+  } catch (e) { /* 隐私模式 */ }
+}
+function fmtDur(since) {
+  if (!since) return '';
+  var sec = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  if (sec < 5) return '刚刚';
+  if (sec < 60) return sec + '秒';
+  var min = Math.floor(sec / 60);
+  if (min < 60) return min + '分' + (sec % 60 ? (sec % 60) + '秒' : '');
+  var hr = Math.floor(min / 60);
+  if (hr < 24) return hr + '小时' + (min % 60 ? (min % 60) + '分' : '');
+  return Math.floor(hr / 24) + '天';
+}
+function fmtRelTime(v) {
+  if (!v) return '';
+  var ms = typeof v === 'number' ? v : Date.parse(v);
+  if (!isFinite(ms)) return '';
+  var sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 10) return '刚刚';
+  if (sec < 60) return sec + '秒前';
+  if (sec < 3600) return Math.floor(sec / 60) + '分钟前';
+  if (sec < 86400) return Math.floor(sec / 3600) + '小时前';
+  var d = new Date(ms);
+  var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+  return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function ccStateText(st, since) {
+  var d = fmtDur(since);
+  if (st === 'busy') return '运行中' + (d ? ' · ' + d : '');
+  if (st === 'menu') return '等审批' + (d ? ' · 已等 ' + d : '');
+  if (st === 'idle') return '已停下' + (d ? ' · ' + d + (d === '刚刚' ? '' : '前') : '');
+  if (st === 'online') return '在线';
+  if (st === 'offline') return '离线';
+  return '终端' + (d ? ' · ' + d : '');
+}
+function ccRoomPillHTML(room) {
+  if (!room || !room.joined) return '<span class="cc-rpill"><span class="rdot"></span>单机模式</span>';
+  if (room.online) {
+    return '<span class="cc-rpill on"><span class="rdot"></span>房间在线 · ' +
+      (room.nodes ? room.nodes.length : 1) + ' 台机器（' + esc(room.name) + '）</span>';
+  }
+  return '<span class="cc-rpill err" title="' + esc(room.error || '') + '"><span class="rdot"></span>未连上房间</span>';
+}
+function ccPendingHTML(list) {
+  if (!list || !list.length) return '';
+  return '<div class="cc-pending"><div class="cc-pending-hd"><span>⚠ 待你处理 · ' + list.length +
+    ' 项审批 / 提问</span><span style="font-size:11.5px;font-weight:400">直接点选项即可放行或回复</span></div>' +
+    '<div class="cc-ap-list">' + list.map(function (ap, idx) {
+      var who = (ap.local ? '本机' : ap.hostName) + ' · ' + (ap.session || ap.target);
+      var body = '';
+      if (ap.oldNode) {
+        body = '<div class="cc-note">该节点为旧版本，升级并重启 agbridge 后可在此直接审批</div>';
+      } else if (!ap.menu || !ap.menu.options || !ap.menu.options.length) {
+        body = '<div class="cc-note">正在等待菜单详情…</div>';
+      } else {
+        body = (ap.menu.question ? '<div class="cc-ap-q">' + esc(ap.menu.question) + '</div>' : '') +
+          '<div class="copts">' + ap.menu.options.map(function (o, oi) {
+            var ch = ap.menu.nav ? (o.i !== undefined ? o.i : oi) : o.n;
+            return '<button class="copt cc-ap-opt' + (o.sel ? ' sel' : '') + '" data-ai="' + idx +
+              '" data-ch="' + esc(String(ch)) + '"' + (ap.canApprove ? '' : ' disabled title="目标机未开启跨机审批权限"') + '>' +
+              (ap.menu.nav ? '' : '<b>' + esc(String(o.n)) + '</b>') + esc(o.label) +
+              (o.desc ? '<small>' + esc(o.desc) + '</small>' : '') + '</button>';
+          }).join('') + '</div>' +
+          (ap.canApprove ? '' : '<div class="cc-note">目标机未勾选「允许跨机审批」，当前只读展示</div>');
+      }
+      return '<div class="cc-ap-card"><div class="cc-ap-meta"><b>' + esc(who) + '</b>' +
+        (ap.agent ? '<span class="badge">' + esc(ap.agent) + '</span>' : '') +
+        '<span class="cc-st menu">' + esc(ccStateText('menu', ap.stateSince)) + '</span>' +
+        (ap.cwd ? '<span class="mono" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">' + esc(ap.cwd) + '</span>' : '') +
+        '</div>' + body + '</div>';
+    }).join('') + '</div></div>';
+}
+function ccNodeCapsHTML(caps, isLocal, oldNode) {
+  if (isLocal) return '<span class="cc-node-caps"><span class="cc-cap on">本机全权限</span></span>';
+  if (oldNode || !caps) return '<span class="cc-node-caps"><span class="cc-cap" title="升级远端 cli-console 并重启 agbridge 后生效">旧版本节点</span></span>';
+  var items = [['approve', '审批'], ['control', '控屏'], ['manage', '管理'], ['logs', '日志']];
+  return '<span class="cc-node-caps">' + items.map(function (it) {
+    return '<span class="cc-cap' + (caps[it[0]] ? ' on' : '') + '">' + it[1] + '</span>';
+  }).join('') + '</span>';
+}
+function ccCardTreeHTML(ov, sys) {
+  if (!ov || !ov.local) return '<div class="cc-empty">加载中…</div>';
+  var html = '';
+  // 1. 本机节点
+  var lp = ov.local.panes || [], lmb = ov.local.mailboxes || [];
+  var lMenu = lp.filter(function (p) { return p.state === 'menu'; }).length;
+  var lBusy = lp.filter(function (p) { return p.state === 'busy'; }).length;
+  var lIdle = lp.filter(function (p) { return p.state === 'idle'; }).length;
+  var lOpen = CC.collapsed['local'] ? '' : ' open';
+  html += '<details class="cc-node" data-nid="local"' + lOpen + '><summary>' +
+    '<span>🖥 ' + esc(ov.local.name) + '</span><span class="badge">本机</span>' +
+    '<span style="font-size:11.5px;color:var(--muted);font-weight:400">' +
+    (lMenu ? '🟠 ' + lMenu + ' · ' : '') + '🟢 ' + lBusy + ' · ⚪ ' + lIdle + '（共 ' + lp.length + '）</span>' +
+    ccNodeCapsHTML(ov.local.policy, true, false) + '</summary><div class="cc-cards">';
+  if (!lp.length && !lmb.length) {
+    html += '<div class="cc-empty">暂无运行中的 tmux 窗格，可点上方「＋ 新建会话」启动</div>';
+  }
+  lp.forEach(function (pn, idx) {
+    var ackKey = 'local:' + pn.id + ':' + (pn.stateSince || 0);
+    var freshStop = pn.prevState === 'busy' && pn.state === 'idle' && !ccIsAck(ackKey);
+    var cls = 'cc-card' + (pn.state === 'menu' ? ' st-menu' : freshStop ? ' st-stopped' : '');
+    var targetAddr = pn.session || pn.id;
+    html += '<div class="' + cls + '" data-local-i="' + idx + '">' +
+      '<div class="cc-card-top"><span class="cc-st ' + esc(pn.state || 'unknown') + '">' +
+      esc(ccStateText(pn.state, pn.stateSince)) + '</span>' +
+      (freshStop ? '<button class="cc-fresh" data-ack="' + esc(ackKey) + '" title="刚从运行状态停下，点击标为已知晓">刚停下 ✓</button>' : '') +
+      (pn.mode ? '<span class="cc-cap">' + esc(MODE_CN[pn.mode] || pn.mode) + '</span>' : '') +
+      (pn.ssrc ? '<span class="badge">' + esc(pn.ssrc) + '</span>' : (pn.claude ? '<span class="badge">' + esc(pn.cmd) + '</span>' : '')) +
+      '</div><div class="cc-card-t">' + esc(paneLabel(pn)) +
+      (pn.sessionTitle ? ' <span style="font-weight:400;color:var(--muted);font-size:12px">· ' + esc(pn.sessionTitle.slice(0, 42)) + '</span>' : '') +
+      '</div><div class="cc-card-r"><span class="mono" title="' + esc(pn.cwd) + '">' + esc(pn.cwd) + '</span>' +
+      (pn.sessionMtime ? '<span>历史更新 ' + esc(fmtRelTime(pn.sessionMtime)) + '</span>' : '') +
+      (sys && sys.paneMem && sys.paneMem[pn.id] > 1048576 ? '<span>内存 ' + fmtMem(sys.paneMem[pn.id]) + '</span>' : '') +
+      '</div><div class="cc-acts">' +
+      '<button class="cc-open-local" data-i="' + idx + '" data-ack="' + esc(ackKey) + '">看终端</button>' +
+      (pn.sid && pn.sessionProject ? '<button class="cc-open-sess" data-src="' + esc(pn.ssrc || 'claude') +
+        '" data-proj="' + esc(pn.sessionProject) + '" data-sid="' + esc(pn.sid) +
+        '" data-ack="' + esc(ackKey) + '">看会话</button>' : '') +
+      '<button class="cc-msg-to" data-to="' + esc(targetAddr) + '">发消息</button>' +
+      '<button class="cc-kill-local danger" data-i="' + idx + '">关闭</button>' +
+      '</div></div>';
+  });
+  lmb.forEach(function (mb) {
+    html += '<div class="cc-card"><div class="cc-card-top"><span class="cc-st ' +
+      (mb.state === 'online' ? 'busy' : 'offline') + '">' + (mb.state === 'online' ? '信箱在线' : '信箱离线') +
+      '</span><span class="badge">Firekeeper</span></div><div class="cc-card-t">' + esc(mb.name) +
+      '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(mb.name) + '">发消息</button></div></div>';
+  });
+  html += '</div></details>';
+
+  // 2. 远端节点
+  var remotes = (ov.room && ov.room.nodes || []).filter(function (n) { return !n.local; });
+  remotes.forEach(function (node) {
+    var ags = node.agents || [], mbs = node.mailboxes || [];
+    var rMenu = ags.filter(function (a) { return a.state === 'menu'; }).length;
+    var rBusy = ags.filter(function (a) { return a.state === 'busy'; }).length;
+    var rIdle = ags.filter(function (a) { return a.state === 'idle'; }).length;
+    var openAttr = CC.collapsed[node.id] ? '' : ' open';
+    var oldNode = !node.version || node.version < 2;
+    var canControl = !!(node.caps && node.caps.control);
+    var canManage = !!(node.caps && node.caps.manage);
+    html += '<details class="cc-node" data-nid="' + esc(node.id) + '"' + openAttr + '><summary>' +
+      '<span>🌐 ' + esc(node.name) + '</span><span class="cc-cap">' + esc(node.id.slice(0, 8)) + '</span>' +
+      '<span style="font-size:11.5px;color:var(--muted);font-weight:400">' +
+      (rMenu ? '🟠 ' + rMenu + ' · ' : '') + '🟢 ' + rBusy + ' · ⚪ ' + rIdle + '（共 ' + ags.length + '）</span>' +
+      ccNodeCapsHTML(node.caps, false, oldNode) + '</summary><div class="cc-cards">';
+    if (!ags.length && !mbs.length) {
+      html += '<div class="cc-empty">该机器当前没有运行中的 agent 窗格</div>';
+    }
+    ags.forEach(function (ag, ai) {
+      var ackKey = node.id + ':' + ag.id + ':' + (ag.stateSince || 0);
+      var freshStop = ag.prevState === 'busy' && ag.state === 'idle' && !ccIsAck(ackKey);
+      var cls = 'cc-card' + (ag.state === 'menu' ? ' st-menu' : freshStop ? ' st-stopped' : '');
+      var addr = node.name + '/' + (ag.session || ag.id);
+      html += '<div class="' + cls + '">' +
+        '<div class="cc-card-top"><span class="cc-st ' + esc(ag.state || 'unknown') + '">' +
+        esc(ccStateText(ag.state, ag.stateSince)) + '</span>' +
+        (freshStop ? '<button class="cc-fresh" data-ack="' + esc(ackKey) + '" title="刚从运行状态停下，点击标为已知晓">刚停下 ✓</button>' : '') +
+        (ag.mode ? '<span class="cc-cap">' + esc(MODE_CN[ag.mode] || ag.mode) + '</span>' : '') +
+        '<span class="badge">' + esc(ag.agent || 'agent') + '</span></div>' +
+        '<div class="cc-card-t">' + esc(ag.session) + ' <span class="mono" style="font-size:11.5px;color:var(--muted)">' + esc(ag.id) + '</span></div>' +
+        '<div class="cc-card-r"><span class="mono" title="' + esc(ag.cwd) + '">' + esc(ag.cwd) + '</span></div>' +
+        '<div class="cc-acts">' +
+        '<button class="cc-open-remote" data-host="' + esc(node.id) + '" data-hname="' + esc(node.name) +
+        '" data-ai="' + ai + '" data-ack="' + esc(ackKey) + '"' +
+        (canControl ? '' : ' disabled title="目标机未勾选「允许跨机查看裸终端与按键控制」"') + '>看终端</button>' +
+        '<button class="cc-msg-to" data-to="' + esc(addr) + '">发消息</button>' +
+        (canManage ? '<button class="cc-stop-remote danger" data-host="' + esc(node.id) +
+          '" data-hname="' + esc(node.name) + '" data-sess="' + esc(ag.session) + '">停止</button>' : '') +
+        '</div></div>';
+    });
+    mbs.forEach(function (mb) {
+      var addr = node.name + '/' + mb.name;
+      html += '<div class="cc-card"><div class="cc-card-top"><span class="cc-st ' +
+        (mb.state === 'online' ? 'busy' : 'offline') + '">' + (mb.state === 'online' ? '信箱在线' : '信箱离线') +
+        '</span><span class="badge">Firekeeper</span></div><div class="cc-card-t">' + esc(mb.name) +
+        '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(addr) + '">发消息</button></div></div>';
+    });
+    html += '</div></details>';
+  });
+  return html;
+}
+function ccLogsHTML(entries, meta) {
+  var list = (entries || []).filter(function (e) {
+    if (CC.onlyAsk && e.kind !== 'ask') return false;
+    if (CC.filter) {
+      var f = CC.filter.toLowerCase();
+      var hay = [e.from, e.fromLabel, e.toName, e.toLabel, e.toSession, e.id, e.re].join(' ').toLowerCase();
+      if (hay.indexOf(f) < 0) return false;
+    }
+    return true;
+  });
+  var note = '';
+  if (meta && meta.oldRelay) {
+    note = '<div class="cc-note" style="padding:0 2px 6px">⚠ 当前中转为旧版本，仅展示本机通信记录；升级中转机后自动合并全网记录</div>';
+  }
+  if (!list.length) return note + '<div class="cc-empty">暂无匹配的 agent 通信记录</div>';
+  var statText = { sent: '已送达', queued: '排队中', timeout: '超时', gone: '窗格已关', error: '失败' };
+  return note + list.map(function (e) {
+    var body = String(e.body || '');
+    var long = body.length > 260 || body.split('\n').length > 4;
+    var exp = !!CC.expandedLogs[e.id];
+    var replyTo = e.fromLabel || e.from || '';
+    return '<div class="cc-log" data-lid="' + esc(e.id) + '">' +
+      '<div class="cc-log-hd"><b>' + esc(e.fromLabel || e.from) + '</b><span>→</span><b>' +
+      esc(e.toLabel || e.toName) + '</b>' +
+      '<span class="cc-kind ' + esc(e.kind) + '">' + esc(e.kind) + '</span>' +
+      '<span class="mono">#' + esc(e.id) + '</span>' +
+      (e.re ? '<button class="cc-re" data-jump="' + esc(e.re) + '">↩ #' + esc(e.re) + '</button>' : '') +
+      '<span class="cc-lstat ' + esc(e.status) + '">' + esc(statText[e.status] || e.status) + '</span>' +
+      '<span style="margin-left:auto" title="' + esc(e.ts || '') + '">' + esc(fmtRelTime(e.ts)) + '</span></div>' +
+      '<div class="cc-log-body' + (long && !exp ? ' clamped' : '') + '">' + esc(body) + '</div>' +
+      '<div class="cc-log-ft">' +
+      (long ? '<button class="cc-lexp" data-lid="' + esc(e.id) + '">' + (exp ? '收起' : '展开全部') + '</button>' : '') +
+      (e.kind === 'ask' && replyTo && replyTo !== 'human'
+        ? '<button class="cc-lreply" data-to="' + esc(replyTo) + '" data-re="' + esc(e.id) + '">回复 #' + esc(e.id) + '</button>' : '') +
+      (e.error ? '<span style="color:var(--danger)">' + esc(e.error) + '</span>' : '') +
+      '</div></div>';
+  }).join('');
+}
+function ccTargetOptions(ov) {
+  var opts = [];
+  if (!ov) return opts;
+  (ov.local && ov.local.panes || []).forEach(function (pn) {
+    var v = pn.session || pn.id;
+    opts.push({ v: v, label: '本机 · ' + pn.session + ' (' + pn.id + (pn.ssrc ? ' · ' + pn.ssrc : '') + ')' });
+  });
+  (ov.local && ov.local.mailboxes || []).forEach(function (mb) {
+    opts.push({ v: mb.name, label: '本机信箱 · ' + mb.name });
+  });
+  (ov.room && ov.room.nodes || []).filter(function (n) { return !n.local; }).forEach(function (n) {
+    (n.agents || []).forEach(function (ag) {
+      var v = n.name + '/' + (ag.session || ag.id);
+      opts.push({ v: v, label: n.name + ' · ' + ag.session + ' (' + ag.agent + ')' });
+    });
+    (n.mailboxes || []).forEach(function (mb) {
+      opts.push({ v: n.name + '/' + mb.name, label: n.name + ' 信箱 · ' + mb.name });
+    });
+  });
+  return opts;
+}
+function ccRoomPanelHTML(ov) {
+  var pol = (ov && ov.local && ov.local.policy) || { approve: false, control: false, manage: false, logs: true };
+  var room = (ov && ov.room) || { joined: false, suggestedHost: '127.0.0.1', relayPort: 7432, name: '' };
+  var left = '<div><h4>本机跨机权限设置</h4><div class="cc-checks">' +
+    '<label class="cc-chk"><input type="checkbox" id="polApprove"' + (pol.approve ? ' checked' : '') + '>' +
+    '<span>允许跨机审批确认<small>房间内其他机器可直接点选本机当前的权限/提问菜单（核对进程和菜单防误点）</small></span></label>' +
+    '<label class="cc-chk"><input type="checkbox" id="polControl"' + (pol.control ? ' checked' : '') + '>' +
+    '<span>允许跨机查看裸终端与按键控制<small>开放远端查看终端屏幕、发送文本与快捷键（高权限，仅对信任房间开启）</small></span></label>' +
+    '<label class="cc-chk"><input type="checkbox" id="polManage"' + (pol.manage ? ' checked' : '') + '>' +
+    '<span>允许跨机新建 / 关闭会话<small>对应 agbridge --allow-manage，允许远端在本机启停 agent 会话</small></span></label>' +
+    '<label class="cc-chk"><input type="checkbox" id="polLogs"' + (pol.logs ? ' checked' : '') + '>' +
+    '<span>共享本机通信记录<small>允许房间总控台汇总本机的 agbridge 消息流</small></span></label>' +
+    '</div><div class="cc-row"><button id="ccSavePol" class="primary">保存并生效</button>' +
+    '<span id="ccPolMsg" class="cc-note" style="margin:0">修改后自动热加载（≤5 秒同步至房间）</span></div></div>';
+
+  var right = '<div><h4>跨机房间（agbridge TLS 群组）</h4>';
+  if (room.joined) {
+    right += '<div class="cc-subbox"><b>当前已加入房间</b>' +
+      '<div class="cc-note" style="margin-top:0">中转地址：<span class="mono">' + esc(room.address) + '</span> · 本机名：<b>' +
+      esc(room.name) + '</b> · ID：<span class="mono">' + esc(room.machineId) + '</span></div>' +
+      (room.error ? '<div class="cc-note err">' + esc(room.error) + '</div>' : '<div class="cc-note ok">✓ 已连接在线</div>') +
+      (room.roomCode ? '<div class="cc-code"><span id="ccRoomCode" title="把房间码发给其他机器在终端页加入即可互通">' +
+        esc(room.roomCode) + '</span><button id="ccCopyCode">复制房间码</button></div>' : '') +
+      '<div class="cc-row">' +
+      (!room.online ? '<button id="ccRoomConn" class="primary">上线连接</button>' : '') +
+      '<button id="ccRoomLeave" class="danger">退出房间</button></div></div>';
+  }
+  right += '<div class="cc-subbox"><b>' + (room.joined ? '切换 / 加入其他房间' : '加入已有房间') + '</b>' +
+    '<div class="cc-row"><input id="ccJoinCode" style="flex:2;min-width:180px" placeholder="粘贴房间码（地址:端口#加入码）" autocomplete="off">' +
+    '<input id="ccJoinName" style="flex:1;min-width:100px" value="' + esc(room.name || '') + '" placeholder="本机名称" autocomplete="off">' +
+    '<button id="ccJoinBtn" class="primary">加入房间</button></div></div>' +
+    '<div class="cc-subbox"><b>在本机创建新房间（起中转服务）</b>' +
+    '<div class="cc-row"><input id="ccHostIp" style="flex:1.4;min-width:120px" value="' + esc(room.suggestedHost || '127.0.0.1') + '" placeholder="对外可达 IP（如 Tailscale IP）">' +
+    '<input id="ccHostPort" style="width:76px" value="' + esc(String(room.relayPort || 7432)) + '" placeholder="端口">' +
+    '<input id="ccHostName" style="flex:1;min-width:96px" value="' + esc(room.name || '') + '" placeholder="本机名称">' +
+    '<button id="ccCreateRoom">创建房间</button></div>' +
+    '<div class="cc-note">其他机器在 cli-console 终端页粘贴生成的房间码加入后，即可互相看到终端与通信</div></div>' +
+    '<div id="ccRoomMsg" class="cc-note"></div></div>';
+  return '<div class="cc-panel-grid">' + left + right + '</div>';
+}
+function ccNewBoxHTML(ov) {
   var cwds = {};
   sessions.forEach(function (s) { if (s.cwd) cwds[s.cwd] = 1; });
-  h += '<div class="termbar tnew">' +
-    '<input id="tname" placeholder="会话名（可空）" autocomplete="off">' +
-    '<input id="tcwd" list="tcwds" placeholder="目录（空=默认）" autocomplete="off">' +
+  var remoteManage = (ov && ov.room && ov.room.nodes || []).filter(function (n) {
+    return !n.local && n.caps && n.caps.manage;
+  });
+  return '<div class="termbar tnew" style="margin-bottom:12px">' +
+    '<select id="tnewHost" style="border:1px solid var(--line);background:var(--field);color:var(--ink);border-radius:9px;padding:7px 9px;font-size:12.5px">' +
+    '<option value="">本机（' + esc(ov && ov.local ? ov.local.name : 'local') + '）</option>' +
+    remoteManage.map(function (n) {
+      return '<option value="' + esc(n.id) + '">远端 · ' + esc(n.name) + '</option>';
+    }).join('') + '</select>' +
+    '<input id="tname" placeholder="会话名（本机可空，远端必填）" autocomplete="off">' +
+    '<input id="tcwd" list="tcwds" placeholder="工作目录（远端须填绝对路径）" autocomplete="off">' +
     '<datalist id="tcwds">' + Object.keys(cwds).sort().map(function (c) {
       return '<option value="' + esc(c) + '">';
     }).join('') + '</datalist>' +
-    '<input id="tcmd" placeholder="启动命令（空=shell，填 claude 直接开）" autocomplete="off">' +
-    '<button id="tcreate" class="primary">＋ 新建会话</button></div>';
-  if (!panes.length) h += '<div class="empty"><b>没有正在运行的 tmux 窗格</b>用上面的表单新建一个终端会话</div>';
-  else h += '<div class="card-list">' + panes.map(function (pn, i) {
-    return '<div class="card-item pane-card" data-i="' + i + '"><div class="t">' +
-      esc(paneLabel(pn)) + ' · ' + esc(pn.cmd) +
-      (pn.sid ? ' <span class="badge" title="会话 ' + esc(pn.sid) + '">' +
-        esc((pn.ssrc || 'claude') + ' ' + pn.sid.slice(0, 8)) + '</span>'
-        : pn.claude ? ' <span class="badge">agent?</span>' : '') +
-      '</div><div class="r"><span class="mono">' + esc(pn.cwd) + '</span><span>' +
-      pn.w + '×' + pn.h + '</span>' +
-      (sys && sys.paneMem && sys.paneMem[pn.id] > 1048576
-        ? '<span class="pmem" title="窗格进程树的常驻内存">内存 ' +
-          fmtMem(sys.paneMem[pn.id]) + '</span>' : '') + '</div>' +
-      '<button class="pkill" data-i="' + i + '" title="关闭窗格（终止其中进程）">✕</button></div>';
-  }).join('') + '</div>';
-  h += '</div>';
+    '<input id="tcmd" placeholder="启动命令（空=shell；远端填 claude/codex/agy）" autocomplete="off">' +
+    '<button id="tcreate" class="primary">＋ 启动</button></div>';
+}
+function ccBindDynamicEvents() {
   var conv = $('#conv');
-  conv.innerHTML = h; conv.scrollTop = 0;
-  $('#trefresh').onclick = openTermList;
-  $('#tcreate').onclick = async function () {
-    var b = $('#tcreate'); b.disabled = true; b.textContent = '创建中…';
-    try {
-      var r = await fetch('api/tmux/new', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: $('#tname').value.trim(), cwd: $('#tcwd').value.trim(),
-          cmd: $('#tcmd').value.trim() })
-      });
-      var j = await r.json().catch(function () { return {}; });
-      if (!j.ok) { alert('创建失败：' + (j.error || r.status)); return; }
-      if (j.pane) openPane(j.pane); else openTermList(); // 建好直接进画面
-    } finally { b.disabled = false; b.textContent = '＋ 新建会话'; }
-  };
-  conv.querySelectorAll('.pane-card').forEach(function (el) {
-    el.onclick = function () { openPane(TMUX.panes[+el.dataset.i]); };
+  if (!conv) return;
+  // 待审批选项点击
+  conv.querySelectorAll('.cc-ap-opt').forEach(function (btn) {
+    btn.onclick = async function () {
+      var ap = CC.ov && CC.ov.pendingApprovals && CC.ov.pendingApprovals[+btn.dataset.ai];
+      if (!ap || !ap.canApprove) return;
+      var card = btn.closest('.cc-ap-card');
+      card.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+      try {
+        var r = await fetch('api/console/approve', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: ap.host, target: ap.target, choice: btn.dataset.ch,
+            nav: !!(ap.menu && ap.menu.nav), enter: !!(ap.menu && ap.menu.enter),
+            expectedQuestion: (ap.menu && ap.menu.question) || '',
+          })
+        });
+        var j = await r.json().catch(function () { return {}; });
+        if (!j.ok) alert('审批发送失败：' + (j.error || r.status));
+      } catch (e) { alert('审批发送失败：' + e); }
+      refreshConsoleData(true);
+    };
   });
-  conv.querySelectorAll('.pkill').forEach(function (b) {
-    b.onclick = async function (e) {
-      e.stopPropagation(); // 别顺手打开了这个窗格
-      var pn = TMUX.panes[+b.dataset.i];
+  // 卡片树折叠记忆
+  conv.querySelectorAll('.cc-node').forEach(function (d) {
+    d.ontoggle = function () { CC.collapsed[d.dataset.nid] = !d.open; };
+  });
+  // 「刚停下」标记消掉
+  conv.querySelectorAll('.cc-fresh').forEach(function (b) {
+    b.onclick = function (e) {
+      e.stopPropagation();
+      ccAck(b.dataset.ack);
+      ccRenderDynamic();
+    };
+  });
+  // 本机看终端
+  conv.querySelectorAll('.cc-open-local').forEach(function (b) {
+    b.onclick = function () {
+      if (b.dataset.ack) ccAck(b.dataset.ack);
+      var pn = CC.ov && CC.ov.local && CC.ov.local.panes[+b.dataset.i];
+      if (pn) openPane(pn);
+    };
+  });
+  // 本机看会话
+  conv.querySelectorAll('.cc-open-sess').forEach(function (b) {
+    b.onclick = function () {
+      if (b.dataset.ack) ccAck(b.dataset.ack);
+      var src = b.dataset.src || 'claude';
+      if (src !== SRC) switchSrc(src);
+      open({ src: src, project: b.dataset.proj, id: b.dataset.sid });
+    };
+  });
+  // 本机关闭窗格
+  conv.querySelectorAll('.cc-kill-local').forEach(function (b) {
+    b.onclick = async function () {
+      var pn = CC.ov && CC.ov.local && CC.ov.local.panes[+b.dataset.i];
+      if (!pn) return;
       if (!confirm('关闭窗格 ' + paneLabel(pn) + '（' + pn.cmd + '）？\n\n其中运行的进程会被终止。')) return;
       var r = await fetch('api/tmux/kill', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1657,23 +2003,416 @@ async function openTermList() {
       });
       var j = await r.json().catch(function () { return {}; });
       if (!j.ok) { alert('关闭失败：' + (j.error || r.status)); return; }
-      openTermList();
+      refreshConsoleData(true);
     };
   });
-  if (TMUX.enabled) paneTimer = setTimeout(pollSys, 10000); // 状态条定时刷新
+  // 远端看终端
+  conv.querySelectorAll('.cc-open-remote').forEach(function (b) {
+    b.onclick = function () {
+      if (b.dataset.ack) ccAck(b.dataset.ack);
+      var node = (CC.ov && CC.ov.room && CC.ov.room.nodes || []).filter(function (n) { return n.id === b.dataset.host; })[0];
+      var ag = node && node.agents[+b.dataset.ai];
+      if (node && ag) openRemotePane(node.id, node.name, ag);
+    };
+  });
+  // 远端停止会话
+  conv.querySelectorAll('.cc-stop-remote').forEach(function (b) {
+    b.onclick = async function () {
+      if (!confirm('停止远端会话 ' + b.dataset.hname + '/' + b.dataset.sess + '？')) return;
+      var r = await fetch('api/console/remote/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: b.dataset.host, action: 'stop', session: b.dataset.sess })
+      });
+      var j = await r.json().catch(function () { return {}; });
+      if (!j.ok) { alert('停止失败：' + (j.error || r.status)); return; }
+      refreshConsoleData(true);
+    };
+  });
+  // 快捷发消息预填
+  conv.querySelectorAll('.cc-msg-to').forEach(function (b) {
+    b.onclick = function () { ccPrefillSend(b.dataset.to, 'ask', ''); };
+  });
+  // 日志展开/收起、引用跳转、快捷回复
+  conv.querySelectorAll('.cc-lexp').forEach(function (b) {
+    b.onclick = function () {
+      CC.expandedLogs[b.dataset.lid] = !CC.expandedLogs[b.dataset.lid];
+      ccRenderLogs();
+    };
+  });
+  conv.querySelectorAll('.cc-re').forEach(function (b) {
+    b.onclick = function () {
+      var target = conv.querySelector('.cc-log[data-lid="' + b.dataset.jump.replace(/"/g, '\\"') + '"]');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('flash');
+        setTimeout(function () { target.classList.remove('flash'); }, 1500);
+      }
+    };
+  });
+  conv.querySelectorAll('.cc-lreply').forEach(function (b) {
+    b.onclick = function () { ccPrefillSend(b.dataset.to, 'reply', b.dataset.re); };
+  });
+}
+function ccPrefillSend(to, kind, re) {
+  var wrap = $('.ccwrap');
+  if (wrap && window.matchMedia('(max-width:900px)').matches) {
+    CC.mtab = 'feed';
+    wrap.dataset.mtab = 'feed';
+    wrap.querySelectorAll('.cc-mtabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.mt === 'feed'); });
+  }
+  var sel = $('#ccSendTo'), custom = $('#ccSendToCustom'), kSel = $('#ccSendKind'), reIn = $('#ccSendRe'), body = $('#ccSendBody');
+  if (sel) {
+    var matched = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === to) { sel.value = to; matched = true; break; }
+    }
+    if (!matched && custom) { sel.value = '__custom__'; custom.style.display = ''; custom.value = to; }
+    else if (custom) { custom.style.display = 'none'; }
+  }
+  if (kSel && kind) kSel.value = kind;
+  if (reIn) {
+    reIn.value = re || '';
+    reIn.style.display = (kSel && kSel.value === 'reply') ? '' : 'none';
+  }
+  if (body) body.focus();
+}
+function ccBindRoomEvents() {
+  var savePol = $('#ccSavePol');
+  if (savePol) {
+    ['#polApprove', '#polControl', '#polManage', '#polLogs'].forEach(function (id) {
+      var el = $(id);
+      if (el) el.onchange = function () { CC.policyDirty = true; };
+    });
+    savePol.onclick = async function () {
+      savePol.disabled = true;
+      var msg = $('#ccPolMsg');
+      try {
+        var r = await fetch('api/console/policy', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            approve: !!$('#polApprove').checked,
+            control: !!$('#polControl').checked,
+            manage: !!$('#polManage').checked,
+            logs: !!$('#polLogs').checked,
+          })
+        });
+        var j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { if (msg) { msg.className = 'cc-note err'; msg.textContent = '保存失败：' + (j.error || r.status); } return; }
+        CC.policyDirty = false;
+        if (msg) { msg.className = 'cc-note ok'; msg.textContent = '✓ 已保存，跨机权限几秒内自动生效'; }
+        refreshConsoleData(true);
+      } finally { savePol.disabled = false; }
+    };
+  }
+  var copyBtn = $('#ccCopyCode');
+  if (copyBtn) {
+    copyBtn.onclick = function () {
+      var code = $('#ccRoomCode') && $('#ccRoomCode').textContent;
+      if (!code) return;
+      navigator.clipboard && navigator.clipboard.writeText(code).then(function () {
+        copyBtn.textContent = '已复制 ✓';
+        setTimeout(function () { copyBtn.textContent = '复制房间码'; }, 1500);
+      }).catch(function () { prompt('复制房间码：', code); });
+    };
+  }
+  var roomAction = async function (payload, btn, okText) {
+    if (btn) btn.disabled = true;
+    var msg = $('#ccRoomMsg');
+    if (msg) { msg.className = 'cc-note'; msg.textContent = '处理中…'; }
+    try {
+      var r = await fetch('api/console/room', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      var j = await r.json().catch(function () { return {}; });
+      if (!j.ok) {
+        if (msg) { msg.className = 'cc-note err'; msg.textContent = '失败：' + (j.error || r.status); }
+        return false;
+      }
+      if (msg) { msg.className = 'cc-note ok'; msg.textContent = okText; }
+      CC.policyDirty = false;
+      await refreshConsoleData(true);
+      return true;
+    } finally { if (btn) btn.disabled = false; }
+  };
+  var createBtn = $('#ccCreateRoom');
+  if (createBtn) {
+    createBtn.onclick = function () {
+      roomAction({
+        action: 'create',
+        advertiseHost: $('#ccHostIp').value.trim(),
+        port: Number($('#ccHostPort').value.trim() || 7432),
+        name: $('#ccHostName').value.trim(),
+      }, createBtn, '✓ 房间已创建并上线，可复制房间码给其他机器加入');
+    };
+  }
+  var joinBtn = $('#ccJoinBtn');
+  if (joinBtn) {
+    joinBtn.onclick = function () {
+      roomAction({
+        action: 'join',
+        roomCode: $('#ccJoinCode').value.trim(),
+        name: $('#ccJoinName').value.trim(),
+      }, joinBtn, '✓ 已加入房间并上线');
+    };
+  }
+  var connBtn = $('#ccRoomConn');
+  if (connBtn) {
+    connBtn.onclick = function () { roomAction({ action: 'connect' }, connBtn, '✓ 正在上线连接…'); };
+  }
+  var leaveBtn = $('#ccRoomLeave');
+  if (leaveBtn) {
+    leaveBtn.onclick = function () {
+      if (!confirm('确认退出当前跨机房间？本机将断开与其他机器的互通。')) return;
+      roomAction({ action: 'leave' }, leaveBtn, '已退出房间');
+    };
+  }
+}
+function ccRenderLogs() {
+  var el = $('#ccLogs');
+  if (!el) return;
+  el.innerHTML = ccLogsHTML(CC.logs, CC.logsMeta);
+  var mtFeed = $('.cc-mtabs button[data-mt="feed"]');
+  if (mtFeed) mtFeed.textContent = '通信流' + (CC.logs.length ? ' (' + CC.logs.length + ')' : '');
+  ccBindDynamicEvents();
+}
+function ccSyncTargetSelect() {
+  var sel = $('#ccSendTo');
+  if (sel && CC.ov) {
+    var cur = sel.value;
+    var opts = ccTargetOptions(CC.ov);
+    sel.innerHTML = opts.map(function (o) {
+      return '<option value="' + esc(o.v) + '">' + esc(o.label) + '</option>';
+    }).join('') + '<option value="__custom__">手动输入地址…</option>';
+    if (cur && (cur === '__custom__' || opts.some(function (o) { return o.v === cur; }))) sel.value = cur;
+  }
+  var nh = $('#tnewHost');
+  if (nh && CC.ov) {
+    var curH = nh.value;
+    var remoteManage = (CC.ov.room && CC.ov.room.nodes || []).filter(function (n) {
+      return !n.local && n.caps && n.caps.manage;
+    });
+    nh.innerHTML = '<option value="">本机（' + esc(CC.ov.local ? CC.ov.local.name : 'local') + '）</option>' +
+      remoteManage.map(function (n) {
+        return '<option value="' + esc(n.id) + '">远端 · ' + esc(n.name) + '</option>';
+      }).join('');
+    if (curH && remoteManage.some(function (n) { return n.id === curH; })) nh.value = curH;
+  }
+}
+function ccRenderDynamic() {
+  if (view.mode !== 'term' || !CC.ov) return;
+  var rp = $('#ccRoomPill');
+  if (rp) rp.innerHTML = ccRoomPillHTML(CC.ov.room);
+  var pend = $('#ccPending');
+  if (pend) pend.innerHTML = ccPendingHTML(CC.ov.pendingApprovals);
+  var tree = $('#ccTree');
+  if (tree) tree.innerHTML = ccCardTreeHTML(CC.ov, CC.sys);
+  var mtOv = $('.cc-mtabs button[data-mt="overview"]');
+  if (mtOv) {
+    var apN = (CC.ov.pendingApprovals || []).length;
+    mtOv.textContent = '总览' + (apN ? ' · ' + apN + '待审批' : '');
+  }
+  updateTermBadge((CC.ov.pendingApprovals || []).length);
+  ccSyncTargetSelect();
+  ccRenderLogs();
+  var roomPanel = $('#ccRoomPanel');
+  if (roomPanel && !CC.policyDirty && !roomPanel.contains(document.activeElement)) {
+    roomPanel.innerHTML = ccRoomPanelHTML(CC.ov);
+    ccBindRoomEvents();
+  }
+}
+async function refreshConsoleData(includeSys) {
+  if (view.mode !== 'term') return;
+  try {
+    var reqs = [
+      fetch('api/console/overview').then(function (r) { return r.ok ? r.json() : null; }),
+      fetch('api/console/logs?limit=150').then(function (r) { return r.ok ? r.json() : null; }),
+    ];
+    if (includeSys) reqs.push(fetchSys());
+    var res = await Promise.all(reqs);
+    if (view.mode !== 'term') return;
+    if (res[0] && res[0].enabled) {
+      CC.ov = res[0];
+      TMUX.enabled = true;
+      TMUX.panes = res[0].local.panes || [];
+    }
+    if (res[1]) {
+      CC.logs = res[1].entries || [];
+      CC.logsMeta = { oldRelay: !!res[1].oldRelay, remoteErrors: res[1].remoteErrors || [] };
+    }
+    if (includeSys && res[2]) {
+      CC.sys = res[2];
+      var sb = $('#sysbar');
+      if (sb && res[2].mem) sb.outerHTML = sysBarHTML(res[2]);
+    }
+    ccRenderDynamic();
+  } catch (e) { /* 网络抖动，下轮继续 */ }
+}
+var ccPollTick = 0;
+async function pollConsole() {
+  if (view.mode !== 'term') return;
+  if (!document.hidden) {
+    ccPollTick++;
+    await refreshConsoleData(ccPollTick % 3 === 0);
+  }
+  if (view.mode === 'term') paneTimer = setTimeout(pollConsole, 4000);
+}
+async function openTermList() {
+  current = null; view.mode = 'term'; syncNavBtns(); clearTimeout(liveTimer);
+  stopPane(); hideComposer();
+  $('#top').style.display = 'none'; $('#chains').style.display = 'none'; hideUdetail(); hideHits();
+  CC.policyDirty = false;
+  var [ov, lg, sys] = await Promise.all([
+    fetch('api/console/overview').then(function (r) { return r.ok ? r.json() : { enabled: false }; }).catch(function () { return { enabled: false }; }),
+    fetch('api/console/logs?limit=150').then(function (r) { return r.ok ? r.json() : { entries: [] }; }).catch(function () { return { entries: [] }; }),
+    fetchSys(),
+  ]);
+  if (view.mode !== 'term') return;
+  if (!ov || !ov.enabled) {
+    $('#conv').innerHTML = '<div class="empty"><b>tmux 控制台未开启</b>需管理员身份且服务端开启 tmux 桥接</div>';
+    return;
+  }
+  CC.ov = ov; CC.logs = lg.entries || []; CC.logsMeta = lg; CC.sys = sys;
+  TMUX = { enabled: true, panes: ov.local.panes || [], loaded: true };
+  updateTermBadge((ov.pendingApprovals || []).length);
+
+  var h = '<div class="ccwrap" data-mtab="' + esc(CC.mtab) + '">' +
+    '<div class="termbar cc-head"><div class="cc-head-l"><b>总控台</b><span id="ccRoomPill">' +
+    ccRoomPillHTML(ov.room) + '</span></div><div class="cc-head-r">' +
+    '<button id="trefresh">刷新</button>' +
+    '<button id="ccToggleNew">＋ 新建会话</button>' +
+    '<button id="ccToggleRoom"' + (CC.showRoom ? ' class="primary"' : '') + '>房间与权限</button>' +
+    '</div></div>' +
+    '<div class="cc-mtabs">' +
+    '<button data-mt="overview"' + (CC.mtab === 'overview' ? ' class="on"' : '') + '>总览</button>' +
+    '<button data-mt="feed"' + (CC.mtab === 'feed' ? ' class="on"' : '') + '>通信流</button>' +
+    '<button data-mt="room"' + (CC.mtab === 'room' ? ' class="on"' : '') + '>房间与权限</button></div>' +
+    (sysBarHTML(sys) || '<div id="sysbar" style="display:none"></div>') +
+    '<div id="ccNewBox" style="display:' + (CC.showNew ? '' : 'none') + '">' + ccNewBoxHTML(ov) + '</div>' +
+    '<div id="ccRoomPanel" class="cc-panel" style="display:' + (CC.showRoom ? '' : 'none') + '">' + ccRoomPanelHTML(ov) + '</div>' +
+    '<div id="ccPending">' + ccPendingHTML(ov.pendingApprovals) + '</div>' +
+    '<div class="cc-grid">' +
+    '<div class="cc-tree"><div class="cc-col-hd"><span>全部终端（卡片树）</span></div><div id="ccTree">' +
+    ccCardTreeHTML(ov, sys) + '</div></div>' +
+    '<div class="cc-feed"><div class="cc-feed-bar"><b style="color:var(--ink)">agent 通信流</b>' +
+    '<input id="ccLogFilter" value="' + esc(CC.filter) + '" placeholder="筛选机器 / agent…" style="flex:1;min-width:110px;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:4px 8px;font-size:12px">' +
+    '<label class="chk"><input type="checkbox" id="ccOnlyAsk"' + (CC.onlyAsk ? ' checked' : '') + '>只看 ask</label></div>' +
+    '<div class="cc-logs" id="ccLogs"></div>' +
+    '<div class="cc-send"><div class="cc-send-row">' +
+    '<select id="ccSendTo" style="flex:1.4;min-width:140px"></select>' +
+    '<input id="ccSendToCustom" placeholder="如 lab/codex" style="display:none;flex:1;min-width:110px">' +
+    '<select id="ccSendKind" style="width:82px"><option value="ask">ask</option><option value="note">note</option><option value="reply">reply</option></select>' +
+    '<input id="ccSendRe" placeholder="回复编号" style="display:none;width:112px">' +
+    '</div><textarea id="ccSendBody" placeholder="以 human 身份给选定 agent 发一条 agbridge 消息（Ctrl+Enter 发送）…"></textarea>' +
+    '<div class="cc-send-row" style="justify-content:space-between"><span id="ccSendMsg" class="cc-note" style="margin:0"></span>' +
+    '<button id="ccSendBtn" class="primary" style="border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;padding:6px 14px;font-size:12px;font-weight:600;cursor:pointer">发送消息</button></div>' +
+    '</div></div></div></div>';
+
+  var conv = $('#conv');
+  conv.innerHTML = h; conv.scrollTop = 0;
+
+  $('#trefresh').onclick = function () { refreshConsoleData(true); };
+  $('#ccToggleNew').onclick = function () {
+    CC.showNew = !CC.showNew;
+    $('#ccNewBox').style.display = CC.showNew ? '' : 'none';
+  };
+  $('#ccToggleRoom').onclick = function () {
+    CC.showRoom = !CC.showRoom;
+    $('#ccRoomPanel').style.display = CC.showRoom ? '' : 'none';
+    $('#ccToggleRoom').classList.toggle('primary', CC.showRoom);
+  };
+  conv.querySelectorAll('.cc-mtabs button').forEach(function (b) {
+    b.onclick = function () {
+      CC.mtab = b.dataset.mt;
+      $('.ccwrap').dataset.mtab = CC.mtab;
+      conv.querySelectorAll('.cc-mtabs button').forEach(function (x) { x.classList.toggle('on', x === b); });
+    };
+  });
+  $('#tcreate').onclick = async function () {
+    var b = $('#tcreate'); b.disabled = true; b.textContent = '启动中…';
+    try {
+      var host = $('#tnewHost').value;
+      var name = $('#tname').value.trim(), cwd = $('#tcwd').value.trim(), cmd = $('#tcmd').value.trim();
+      var r, j;
+      if (host) {
+        r = await fetch('api/console/remote/session', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ host: host, action: 'start', session: name, agent: cmd || 'claude', cwd: cwd })
+        });
+        j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { alert('远端启动失败：' + (j.error || r.status)); return; }
+        CC.showNew = false; $('#ccNewBox').style.display = 'none';
+        refreshConsoleData(true);
+      } else {
+        r = await fetch('api/tmux/new', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: name, cwd: cwd, cmd: cmd })
+        });
+        j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { alert('创建失败：' + (j.error || r.status)); return; }
+        if (j.pane) openPane(j.pane); else refreshConsoleData(true);
+      }
+    } finally { b.disabled = false; b.textContent = '＋ 启动'; }
+  };
+  $('#ccLogFilter').oninput = function () { CC.filter = this.value.trim(); ccRenderLogs(); };
+  $('#ccOnlyAsk').onchange = function () { CC.onlyAsk = !!this.checked; ccRenderLogs(); };
+  $('#ccSendTo').onchange = function () {
+    $('#ccSendToCustom').style.display = this.value === '__custom__' ? '' : 'none';
+  };
+  $('#ccSendKind').onchange = function () {
+    $('#ccSendRe').style.display = this.value === 'reply' ? '' : 'none';
+  };
+  var doSendBridge = async function () {
+    var to = $('#ccSendTo').value === '__custom__' ? $('#ccSendToCustom').value.trim() : $('#ccSendTo').value;
+    var kind = $('#ccSendKind').value, re = $('#ccSendRe').value.trim(), body = $('#ccSendBody').value.trim();
+    var msg = $('#ccSendMsg'), btn = $('#ccSendBtn');
+    if (!to || !body) { msg.className = 'cc-note err'; msg.textContent = '请选定收件人并输入内容'; return; }
+    btn.disabled = true; msg.className = 'cc-note'; msg.textContent = '发送中…';
+    try {
+      var r = await fetch('api/console/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: to, kind: kind, re: re, body: body, from: 'human' })
+      });
+      var j = await r.json().catch(function () { return {}; });
+      if (!j.ok) { msg.className = 'cc-note err'; msg.textContent = '失败：' + (j.error || r.status); return; }
+      $('#ccSendBody').value = '';
+      msg.className = 'cc-note ok';
+      msg.textContent = (j.status === 'sent' ? '✓ 已送达 #' : '⏳ 已排队 #') + j.id;
+      refreshConsoleData(false);
+    } finally { btn.disabled = false; }
+  };
+  $('#ccSendBtn').onclick = doSendBridge;
+  $('#ccSendBody').onkeydown = function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSendBridge(); }
+  };
+
+  ccBindRoomEvents();
+  ccSyncTargetSelect();
+  ccRenderLogs();
+  ccBindDynamicEvents();
+  ccPollTick = 0;
+  paneTimer = setTimeout(pollConsole, 4000);
   render($('#q').value.trim());
 }
-function openPane(pn) {
+function openRemotePane(hostId, hostName, ag) {
+  openPane({ id: ag.id, session: ag.session, cmd: ag.agent || 'agent', cwd: ag.cwd || '' },
+    { host: hostId, hostName: hostName });
+}
+function openPane(pn, remote) {
+  remote = remote || {};
   current = null; view.mode = 'pane'; syncNavBtns(); clearTimeout(liveTimer); stopPane();
   $('#top').style.display = 'none'; $('#chains').style.display = 'none'; hideUdetail(); hideHits();
   $('#conv').innerHTML = '<div class="termwrap"><div class="termbar">' +
-    '<button id="tback">← 窗格列表</button><b>' + esc(paneLabel(pn)) + '</b><span>' +
-    esc(pn.cmd) + '</span><span class="mono">' + esc(pn.cwd) + '</span>' +
-    '<button id="tfit" title="把 tmux 窗口调成当前屏幕放得下的列数和行数，TUI 会自己重排">适配屏幕</button></div>' +
-    '<div class="termscr" id="termscr"><pre id="termpre"></pre></div>' +
+    '<button id="tback">← 总控台</button><b>' +
+    (remote.host ? ('🌐 ' + esc(remote.hostName || remote.host) + ' · ') : '') +
+    esc(paneLabel(pn)) + '</b><span>' +
+    esc(pn.cmd || pn.agent || '') + '</span><span class="mono">' + esc(pn.cwd || '') + '</span>' +
+    (remote.host ? '' : '<button id="tfit" title="把 tmux 窗口调成当前屏幕放得下的列数和行数，TUI 会自己重排">适配屏幕</button>') +
+    '</div><div class="termscr" id="termscr"><pre id="termpre"></pre></div>' +
     '<button id="tresume" style="display:none">⏸ 已暂停刷新 · 回到底部</button></div>';
   $('#tback').onclick = openTermList;
-  $('#tfit').onclick = function () { fitPane(pn.id, false); };
+  var tfit = $('#tfit');
+  if (tfit) tfit.onclick = function () { fitPane(pn.id, false); };
   termCellCSS();
   // 滑动查看历史时冻结刷新（新画面攒在 panePend），否则每 1.5s 重建 DOM 会掐断手势、
   // 而且抓屏窗口在滚动，内容会在手底下跳
@@ -1688,17 +2427,16 @@ function openPane(pn) {
     if (panePend && paneGap(scr) < 20) paneApply();
   });
   $('#tresume').onclick = paneApply;
-  // 窄屏自动把 tmux 窗口调成屏幕放得下的宽高，免得横着划、画布又只有一小截；
-  // 桌面不自动动（本地可能还 attach 着别的终端），有「适配屏幕」按钮手动触发
-  if (window.matchMedia('(max-width:720px)').matches) {
+  // 窄屏自动把 tmux 窗口调成屏幕放得下的宽高（仅本机）
+  if (!remote.host && window.matchMedia('(max-width:720px)').matches) {
     var cols = fitCols(), rows = fitRows();
     if ((cols && Math.abs(pn.w - cols) > 2) || (rows && Math.abs(pn.h - rows) > 2)) {
       fitPane(pn.id, true);
     }
   }
-  showComposer(pn, 'pane'); // 状态由 pollPane 顺带喂给控制条，不再单独轮询
+  showComposer(pn, 'pane', remote); // 状态由 pollPane 顺带喂给控制条，不再单独轮询
   paneIdle = 0; paneLast = ''; paneHold = 0; panePend = '';
-  pollPane(pn.id);
+  pollPane(pn.id, remote.host || '');
 }
 function paneGap(scr) { return scr.scrollHeight - scr.scrollTop - scr.clientHeight; }
 function paneApply() { // 把攒着的最新画面刷出来并回到底部
@@ -1759,13 +2497,19 @@ var paneIdle = 0, paneLast = '', paneHold = 0, panePend = '';
 function paneDelay() {
   return [1500, 1500, 3000, 4500, 6000][Math.min(paneIdle, 4)];
 }
-async function pollPane(t) {
-  if (view.mode !== 'pane' || COMP.target !== t) return;
-  if (document.hidden) { paneTimer = setTimeout(function () { pollPane(t); }, 3000); return; }
+async function pollPane(t, host) {
+  host = host || '';
+  if (view.mode !== 'pane' || COMP.target !== t || COMP.host !== host) return;
+  if (document.hidden) { paneTimer = setTimeout(function () { pollPane(t, host); }, 3000); return; }
   try {
-    var j = await (await fetch('api/tmux/pane?lines=300&t=' + encodeURIComponent(t))).json();
-    if (view.mode !== 'pane' || COMP.target !== t) return;
-    if (!j.error) {
+    var url = host
+      ? ('api/console/remote/pane?host=' + encodeURIComponent(host) + '&lines=300&t=' + encodeURIComponent(t))
+      : ('api/tmux/pane?lines=300&t=' + encodeURIComponent(t));
+    var j = await (await fetch(url)).json();
+    if (view.mode !== 'pane' || COMP.target !== t || COMP.host !== host) return;
+    if (j.error) {
+      $('#termpre').textContent = '抓取失败：' + j.error;
+    } else {
       if (j.text !== paneLast) {
         paneLast = j.text; paneIdle = 0;
         var scr = $('#termscr');
@@ -1780,10 +2524,10 @@ async function pollPane(t) {
       } else paneIdle++;
       // 画面没变但人已经回到底部：把冻结期攒下的刷出来
       if (panePend && Date.now() >= paneHold && paneGap($('#termscr')) < 90) paneApply();
-      updateCState(j.state);
+      if (j.state) updateCState(j.state);
     }
   } catch (e) { /* 网络抖动 */ }
-  paneTimer = setTimeout(function () { pollPane(t); }, paneDelay());
+  paneTimer = setTimeout(function () { pollPane(t, host); }, paneDelay());
 }
 
 // ---------- 文件区（上传 md / 图片 + 在线编辑，仅管理员，见 /api/files*） ----------

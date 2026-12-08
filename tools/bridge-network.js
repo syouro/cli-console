@@ -19,6 +19,10 @@ const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const stateDir = process.env.AGBRIDGE_DIR || path.join(os.userInfo().homedir, '.agent-bridge');
 const configFile = path.join(stateDir, 'network.json');
 const groupFile = path.join(stateDir, 'relay.key');
+const policyFile = path.join(stateDir, 'policy.json');
+const POLICY_KEYS = ['approve', 'control', 'manage', 'logs'];
+const DEFAULT_POLICY = Object.freeze({ approve: false, control: false, manage: false, logs: true });
+const PROTOCOL_VERSION = 2;
 
 // Write a complete private file, then publish it only if no other process won the race.
 function createOnce(file, value) {
@@ -30,9 +34,57 @@ function createOnce(file, value) {
   finally { fs.unlinkSync(tmp); }
 }
 
+function writeAtomic(file, value) {
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const tmp = file + '.' + crypto.randomUUID();
+  fs.writeFileSync(tmp, value, { flag: 'wx', mode: 0o600 });
+  try { fs.renameSync(tmp, file); }
+  catch (e) { try { fs.unlinkSync(tmp); } catch { /* */ } throw e; }
+}
+
 function readConfig() {
   try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); }
   catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+}
+
+let policyCache = { mtime: -1, raw: null };
+function readPolicyFile() {
+  try {
+    const st = fs.statSync(policyFile);
+    if (st.mtimeMs === policyCache.mtime && policyCache.raw) return policyCache.raw;
+    const raw = JSON.parse(fs.readFileSync(policyFile, 'utf8'));
+    policyCache = { mtime: st.mtimeMs, raw: raw && typeof raw === 'object' ? raw : {} };
+    return policyCache.raw;
+  } catch (e) {
+    if (e.code === 'ENOENT') { policyCache = { mtime: -1, raw: null }; return null; }
+    return null;
+  }
+}
+
+// 本机跨机权限策略：policy.json 按 mtime 热加载；显式写入的布尔项覆盖 CLI 默认值。
+function readPolicy(cliDefaults = {}) {
+  const file = readPolicyFile();
+  const out = {};
+  for (const k of POLICY_KEYS) {
+    if (file && typeof file[k] === 'boolean') out[k] = file[k];
+    else if (typeof cliDefaults[k] === 'boolean') out[k] = cliDefaults[k];
+    else out[k] = DEFAULT_POLICY[k];
+  }
+  return out;
+}
+
+function writePolicy(patch, cliDefaults = {}) {
+  if (!patch || typeof patch !== 'object') throw new Error('无效的权限配置');
+  const next = readPolicy(cliDefaults);
+  for (const k of POLICY_KEYS) {
+    if (patch[k] !== undefined) {
+      if (typeof patch[k] !== 'boolean') throw new Error(`权限字段 ${k} 必须是布尔值`);
+      next[k] = patch[k];
+    }
+  }
+  writeAtomic(policyFile, JSON.stringify(next, null, 2) + '\n');
+  policyCache = { mtime: -1, raw: null };
+  return readPolicy(cliDefaults);
 }
 
 function machineId(key) {
@@ -40,19 +92,55 @@ function machineId(key) {
   return crypto.createHash('sha256').update(key).digest('hex').slice(0, 24);
 }
 
-async function join(address, name, group) {
-  if (readConfig()) throw new Error('本机已加入网络，运行 agbridge up 上线');
+function formatRoomCode(address, group) {
+  return `${String(address || '').trim()}#${String(group || '').trim()}`;
+}
+
+function parseRoomCode(code) {
+  const s = String(code || '').trim();
+  const idx = s.lastIndexOf('#');
+  if (idx <= 0) throw new Error('房间码格式应为 地址:端口#加入码');
+  const address = s.slice(0, idx).trim();
+  const group = s.slice(idx + 1).trim();
+  if (!KEY.test(group)) throw new Error('加入码格式无效');
+  let url;
+  try { url = new URL('tls://' + address); } catch { throw new Error('中转地址格式为 host:port'); }
+  if (!url.hostname || !url.port || +url.port < 1 || +url.port > 65535 || !/^tls:\/\/[^/?#@]+$/.test(url.href)) {
+    throw new Error('中转地址格式为 host:port');
+  }
+  return { address, host: url.hostname.replace(/^\[|\]$/g, ''), port: +url.port, group };
+}
+
+function ensureGroupKey() {
+  createOnce(groupFile, crypto.randomBytes(32).toString('hex') + '\n');
+  const group = invite();
+  if (!KEY.test(group)) throw new Error('中转加入码文件损坏');
+  return group;
+}
+
+async function join(address, name, group, options = {}) {
+  if (!options.replace && readConfig()) throw new Error('本机已加入网络，运行 agbridge up 上线');
   if (!NAME.test(name) || /^[0-9a-f]{24}$/.test(name) || !KEY.test(group)) throw new Error('机器名或加入码格式无效');
-  const url = new URL('tls://' + address);
-  if (!url.hostname || !url.port || +url.port < 1 || !/^tls:\/\/[^/?#@]+$/.test(url.href)) {
+  let url;
+  try { url = new URL('tls://' + address); } catch { throw new Error('中转地址格式为 host:port'); }
+  if (!url.hostname || !url.port || +url.port < 1 || +url.port > 65535 || !/^tls:\/\/[^/?#@]+$/.test(url.href)) {
     throw new Error('中转地址格式为 host:port');
   }
   const key = crypto.randomBytes(32).toString('hex');
   const config = { host: url.hostname.replace(/^\[|\]$/g, ''), port: +url.port, group, key, name };
   await call(config, 'ping'); // Confirm address and invitation before persisting either.
-  createOnce(configFile, JSON.stringify(config) + '\n');
-  if (readConfig().key !== key) throw new Error('本机已由另一个进程加入网络');
+  if (options.replace) {
+    writeAtomic(configFile, JSON.stringify(config) + '\n');
+  } else {
+    createOnce(configFile, JSON.stringify(config) + '\n');
+    if (readConfig().key !== key) throw new Error('本机已由另一个进程加入网络');
+  }
   return machineId(key);
+}
+
+function leave() {
+  try { fs.unlinkSync(configFile); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
 }
 
 function invite() { return fs.readFileSync(groupFile, 'utf8').trim(); }
@@ -142,6 +230,37 @@ async function call(config, method, data) {
   } finally { socket.destroy(); }
 }
 
+function sanitizeMenu(menu) {
+  if (!menu || typeof menu !== 'object' || !Array.isArray(menu.options)) return undefined;
+  const question = typeof menu.question === 'string' ? menu.question.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, 600) : '';
+  const options = [];
+  for (const o of menu.options.slice(0, 24)) {
+    if (!o || typeof o !== 'object' || typeof o.label !== 'string') continue;
+    const item = {
+      label: o.label.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, 200),
+      sel: o.sel === true,
+    };
+    if (typeof o.n === 'number' || (typeof o.n === 'string' && /^[0-9a-zA-Z]{1,4}$/.test(o.n))) item.n = o.n;
+    if (Number.isInteger(o.i) && o.i >= 0 && o.i < 24) item.i = o.i;
+    if (typeof o.desc === 'string' && o.desc) {
+      item.desc = o.desc.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, 300);
+    }
+    options.push(item);
+  }
+  if (!options.length) return undefined;
+  const out = { question, options };
+  if (menu.enter === true) out.enter = true;
+  if (menu.nav === true) out.nav = true;
+  return out;
+}
+
+function sanitizeCaps(caps) {
+  if (!caps || typeof caps !== 'object') return undefined;
+  const out = {};
+  for (const k of POLICY_KEYS) out[k] = caps[k] === true;
+  return out;
+}
+
 function makeRelay(group) {
   const nodes = new Map();
   // OpenSSL's automatic DHE group on a certificate-free PSK server can be only 1024 bits.
@@ -157,16 +276,29 @@ function makeRelay(group) {
         const id = machineId(data.key);
         if (typeof data.name !== 'string' || !NAME.test(data.name) || /^[0-9a-f]{24}$/.test(data.name)) throw new Error('无效的机器名');
         if (node || nodes.has(id)) throw new Error('本机 KEY 已在线，请检查重复运行的 agbridge up');
-        node = { id, name: data.name, agents: [], mailboxes: [], request, seen: Date.now(), socket };
+        node = { id, name: data.name, agents: [], mailboxes: [], caps: undefined, version: undefined, request, seen: Date.now(), socket };
         nodes.set(id, node);
         return id;
       }
       if (method === 'heartbeat' && node) {
         if (!Array.isArray(data.agents)) throw new Error('无效的 agent 清单');
-        const agents = data.agents.map(({ id, session, agent, state, cwd }) => {
+        const agents = data.agents.map(row => {
+          const { id, session, agent, state, cwd } = row || {};
           if (!/^%\d+$/.test(id) || ![session, agent, state, cwd].every(field =>
             typeof field === 'string' && !/[\x00-\x1f\x7f]/.test(field))) throw new Error('无效的窗格记录');
-          return { id, session, agent, state, cwd };
+          const out = { id, session, agent, state, cwd };
+          if (Number.isSafeInteger(row.stateSince) && row.stateSince > 0) out.stateSince = row.stateSince;
+          if (typeof row.prevState === 'string' && /^[a-z]{0,16}$/.test(row.prevState)) {
+            if (row.prevState) out.prevState = row.prevState;
+          }
+          if (typeof row.mode === 'string' && row.mode.length <= 40 && !/[\x00-\x1f\x7f]/.test(row.mode)) {
+            if (row.mode) out.mode = row.mode;
+          }
+          if (state === 'menu') {
+            const m = sanitizeMenu(row.menu);
+            if (m) out.menu = m;
+          }
+          return out;
         });
         const mailboxes = data.mailboxes ?? [];
         if (!Array.isArray(mailboxes)) throw new Error('无效的 Firekeeper 信箱清单');
@@ -177,13 +309,21 @@ function makeRelay(group) {
           return { name, state };
         });
         node.agents = agents;
+        const caps = sanitizeCaps(data.caps);
+        if (caps) node.caps = caps;
+        if (Number.isInteger(data.version) && data.version > 0 && data.version < 100) node.version = data.version;
         node.seen = Date.now();
         return true;
       }
       if (method === 'list') {
-        return [...nodes.values()].map(({ id, name, agents, mailboxes }) => ({ id, name, agents, mailboxes }));
+        return [...nodes.values()].map(({ id, name, agents, mailboxes, caps, version }) => ({
+          id, name, agents, mailboxes,
+          ...(caps ? { caps } : {}),
+          ...(version ? { version } : {}),
+        }));
       }
-      if (method === 'send' || method === 'start' || method === 'stop') {
+      if (method === 'send' || method === 'start' || method === 'stop'
+          || method === 'approve' || method === 'capture' || method === 'input' || method === 'logs') {
         const source = nodes.get(machineId(data.key));
         if (!source) throw new Error('请先在发送机运行 agbridge up');
         let dest = nodes.get(data.host);
@@ -195,12 +335,29 @@ function makeRelay(group) {
         if (!dest) throw new Error((method === 'send' ? '收件机' : '目标机') + '未上线：' + data.host);
         pending++;
         try {
-          if (method !== 'send') {
+          if (method === 'start' || method === 'stop') {
             return await dest.request(method, { session: data.session, agent: data.agent, cwd: data.cwd });
           }
-          return await dest.request('deliver', { message: data.message, sender: source.id,
-            target: data.target, now: data.now === true, sync: data.sync === true },
-          data.sync ? DELIVERY_TIMEOUT : RPC_TIMEOUT);
+          if (method === 'send') {
+            return await dest.request('deliver', { message: data.message, sender: source.id,
+              target: data.target, now: data.now === true, sync: data.sync === true },
+            data.sync ? DELIVERY_TIMEOUT : RPC_TIMEOUT);
+          }
+          if (method === 'approve') {
+            return await dest.request('approve', {
+              target: data.target, choice: data.choice, nav: data.nav === true,
+              enter: data.enter === true, expectedQuestion: data.expectedQuestion || '',
+            });
+          }
+          if (method === 'capture') {
+            return await dest.request('capture', { target: data.target, lines: data.lines });
+          }
+          if (method === 'input') {
+            return await dest.request('input', { target: data.target, text: data.text, keys: data.keys });
+          }
+          if (method === 'logs') {
+            return await dest.request('logs', { limit: data.limit });
+          }
         } finally { pending--; }
       }
       throw new Error('不支持的网络请求');
@@ -217,41 +374,67 @@ function makeRelay(group) {
 
 async function relay(port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('端口应在 1–65535 之间');
-  createOnce(groupFile, crypto.randomBytes(32).toString('hex') + '\n');
-  const group = invite();
-  if (!KEY.test(group)) throw new Error('中转加入码文件损坏');
+  const group = ensureGroupKey();
   const server = makeRelay(group);
   server.listen(port, process.env.AGBRIDGE_BIND || undefined);
   await once(server, 'listening');
   console.log('中转已启动，TCP 端口 ' + port + '。用 agbridge invite 查看加入码。');
+  return server;
 }
 
-async function runNode(config, discover, receive, manage) {
+async function runNode(config, discover, receive, manage, handlers = {}) {
   const id = machineId(config.key);
-  for (;;) {
-    let socket, closed;
+  const signal = handlers.signal || null;
+  while (!signal?.aborted) {
+    let socket, closed, onAbort;
     try {
       socket = await connect(config);
       closed = new AbortController();
       socket.once('close', () => closed.abort());
+      onAbort = () => socket.destroy();
+      if (signal) {
+        if (signal.aborted) { socket.destroy(); break; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       const request = channel(socket, (method, data) => {
         if (method === 'deliver') return receive(data, id);
         if (method === 'start' || method === 'stop') {
-          if (!manage) throw new Error('目标机未开启远程会话管理，请运行 agbridge up --allow-manage');
-          return manage(method, data);
+          const fn = handlers.manage || manage;
+          if (!fn) throw new Error('目标机未开启远程会话管理，请运行 agbridge up --allow-manage');
+          return fn(method, data);
         }
+        if (method === 'approve' && handlers.approve) return handlers.approve(data);
+        if (method === 'capture' && handlers.capture) return handlers.capture(data);
+        if (method === 'input' && handlers.input) return handlers.input(data);
+        if (method === 'logs' && handlers.logs) return handlers.logs(data);
         throw new Error('不支持的请求');
       });
       await request('register', { name: config.name, key: config.key });
-      console.log('已连接中转：' + config.name + ' (' + id + ')');
-      while (!socket.destroyed) {
+      if (!handlers.quiet) console.log('已连接中转：' + config.name + ' (' + id + ')');
+      if (handlers.onStatus) handlers.onStatus({ online: true, id, error: '' });
+      while (!socket.destroyed && !signal?.aborted) {
         await request('heartbeat', await discover());
         await sleep(HEARTBEAT, undefined, { signal: closed.signal });
       }
-    } catch (e) { if (e.name !== 'AbortError') console.error(e.message); }
-    finally { socket?.destroy(); }
-    await sleep(2000);
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        if (!handlers.quiet) console.error(e.message);
+        if (handlers.onStatus) handlers.onStatus({ online: false, id, error: e.message });
+      }
+    } finally {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      socket?.destroy();
+    }
+    if (signal?.aborted) break;
+    try { await sleep(2000, undefined, signal ? { signal } : undefined); }
+    catch { break; }
   }
 }
 
-module.exports = { readConfig, machineId, join, invite, relay, runNode, call, makeRelay };
+module.exports = {
+  readConfig, machineId, join, leave, invite, ensureGroupKey,
+  formatRoomCode, parseRoomCode,
+  DEFAULT_POLICY, POLICY_KEYS, PROTOCOL_VERSION, readPolicy, writePolicy,
+  sanitizeMenu, sanitizeCaps,
+  relay, runNode, call, makeRelay,
+};

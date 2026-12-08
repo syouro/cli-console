@@ -233,3 +233,8 @@ node --test        # test/ 下的 node:test 用例（纯函数 + parseSession + 
   exec 启动的 claude 没子进程，得看 pane_pid 自己）。
 
 - 多机互通由 `tools/bridge-network.js` 实现。`agbridge relay` 维护在线节点，`agbridge up` 通过 TLS 注册并上报心跳和前台 agent。跨机地址用 `机器/agent`，回复时照抄 `from`。收件节点按窗格串行投递，并在粘贴前复查 agent 进程身份。配置步骤见 README 的「多机互通」。
+- **总控台与跨机权限（v2 协议，向后兼容旧节点）**：
+  - 终端页升级为**总控台**：聚合本机 + 同房间全部远端机器的 `menu` 待审批队列（侧栏 `#termBtn` 带角标数）、按机器分组的终端卡片树（`stateSince`/`prevState` 追踪运行/等待/停下时长，本机冷启动用绑定会话 `mtime` 兜底，`busy→idle` 标「刚停下」）、合并全网 `agbridge` 通信流（`/api/console/logs` 按 `#id` 去重）与桌面双栏 / 手机三切页布局。
+  - **跨机权限热加载**：每台机器在 UI「房间与权限」勾选写入 `~/.agent-bridge/policy.json`（`chmod 600`：`approve`/`control`/`manage`/`logs`），`agbridge up` 按 mtime 热加载并随心跳广播 `caps`；显式写入的布尔项优先于 CLI 启动参数（如 `--allow-manage`）。跨机 `approve` 限制仅对前台 agent 的当前 `menu` 生效并核对 `expectedQuestion` 防误点。
+  - **UI 房间管理**：`/api/console/room` 支持在网页「创建房间」（内嵌 `makeRelay` 生成 `地址:端口#加入码`）、「加入房间」（粘贴房间码并启动内嵌 `runNode`，持久化 `~/.agent-bridge/ui-room.json`）、「上线连接」与「退出房间」；若本机已有外部 `agbridge up` 在线则不冲突。
+  - 所有 `/api/console/*` 路由均仅限管理员且受 `TMUX_UI` 开关控制。

@@ -1697,6 +1697,311 @@ function paneState(raw) {
   return { kind: 'unknown', mode };
 }
 
+const bridgeNet = require('./tools/bridge-network.js');
+const { readMailboxes, mailboxRows } = require('./tools/bridge-mailboxes.js');
+let _bridgeMod = null;
+function getBridge() {
+  if (!_bridgeMod) _bridgeMod = require('./tools/bridge.js');
+  return _bridgeMod;
+}
+
+// ---------- 总控台：本机状态跳变追踪 & 跨机房间运行时 ----------
+const LOCAL_STATE = new Map(); // paneId -> { state, stateSince, prevState }
+function trackLocalState(id, state, now, fallbackSince) {
+  let rec = LOCAL_STATE.get(id);
+  if (!rec) {
+    rec = { state, stateSince: fallbackSince > 0 ? fallbackSince : now, prevState: '' };
+    LOCAL_STATE.set(id, rec);
+  } else if (rec.state !== state) {
+    rec.prevState = rec.state;
+    rec.state = state;
+    rec.stateSince = now;
+  }
+  return { stateSince: rec.stateSince, prevState: rec.prevState };
+}
+
+function defaultAdvertiseHost() {
+  const ifs = os.networkInterfaces();
+  let fallback = '';
+  for (const list of Object.values(ifs)) {
+    for (const addr of list || []) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr.address)) return addr.address; // Tailscale CGNAT 优先
+      if (!fallback) fallback = addr.address;
+    }
+  }
+  return fallback || '127.0.0.1';
+}
+
+function bridgeStateDir() {
+  return process.env.AGBRIDGE_DIR || path.join(os.userInfo().homedir, '.agent-bridge');
+}
+function uiRoomFile() { return path.join(bridgeStateDir(), 'ui-room.json'); }
+function readUiRoom() {
+  try { return JSON.parse(fs.readFileSync(uiRoomFile(), 'utf8')); } catch { return null; }
+}
+function writeUiRoom(data) {
+  const dir = bridgeStateDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = uiRoomFile() + '.' + crypto.randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  fs.renameSync(tmp, uiRoomFile());
+}
+function removeUiRoom() {
+  try { fs.unlinkSync(uiRoomFile()); } catch { /* */ }
+}
+
+const roomRuntime = {
+  relayServer: null,
+  relayPort: 0,
+  relayGroup: '',
+  nodeAbort: null,
+  nodeStatus: { online: false, error: '' },
+};
+
+async function startEmbeddedRelay(port) {
+  if (roomRuntime.relayServer && roomRuntime.relayPort === port) {
+    return { port, group: roomRuntime.relayGroup };
+  }
+  await stopEmbeddedRelay();
+  const group = bridgeNet.ensureGroupKey();
+  const srv = bridgeNet.makeRelay(group);
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(port, process.env.AGBRIDGE_BIND || undefined, () => {
+      srv.removeListener('error', reject);
+      resolve();
+    });
+  });
+  roomRuntime.relayServer = srv;
+  roomRuntime.relayPort = port;
+  roomRuntime.relayGroup = group;
+  return { port, group };
+}
+
+async function stopEmbeddedRelay() {
+  if (!roomRuntime.relayServer) return;
+  const srv = roomRuntime.relayServer;
+  roomRuntime.relayServer = null;
+  roomRuntime.relayPort = 0;
+  roomRuntime.relayGroup = '';
+  await new Promise((resolve) => srv.close(() => resolve()));
+}
+
+function stopEmbeddedNode() {
+  if (roomRuntime.nodeAbort) {
+    roomRuntime.nodeAbort.abort();
+    roomRuntime.nodeAbort = null;
+  }
+  roomRuntime.nodeStatus = { online: false, error: '' };
+}
+
+function startEmbeddedNode(config) {
+  stopEmbeddedNode();
+  const bridge = getBridge();
+  const ac = new AbortController();
+  const tracker = bridge.createStateTracker();
+  const handlers = bridge.createNodeHandlers({});
+  roomRuntime.nodeAbort = ac;
+  bridgeNet.runNode(
+    config,
+    () => bridge.discoverMembers(true, { tracker, cliDefaults: {} }),
+    bridge.receiveRemote,
+    handlers.manage,
+    {
+      ...handlers,
+      signal: ac.signal,
+      quiet: true,
+      onStatus: (st) => { roomRuntime.nodeStatus = { online: !!st.online, error: st.error || '' }; },
+    },
+  ).catch(() => {});
+}
+
+async function bootUiRoom() {
+  if (!TMUX_UI) return;
+  const meta = readUiRoom();
+  if (!meta) return;
+  try {
+    if (meta.hostRelay && meta.relayPort) {
+      await startEmbeddedRelay(Number(meta.relayPort));
+    }
+    const cfg = bridgeNet.readConfig();
+    if (!cfg || !meta.autoConnect) return;
+    const selfId = bridgeNet.machineId(cfg.key);
+    let alreadyOnline = false;
+    try {
+      const nodes = await bridgeNet.call(cfg, 'list');
+      alreadyOnline = Array.isArray(nodes) && nodes.some((n) => n.id === selfId);
+    } catch { /* 中转可能刚启动或暂不可达，仍由嵌入式节点重连 */ }
+    if (!alreadyOnline) startEmbeddedNode(cfg);
+  } catch (e) {
+    roomRuntime.nodeStatus = { online: false, error: String(e.message || e) };
+  }
+}
+
+async function shutdownUiRoom() {
+  stopEmbeddedNode();
+  await stopEmbeddedRelay();
+}
+
+function sessionInfoOf(pn) {
+  if (!pn || !pn.sid) return { mtime: 0, project: '', title: '' };
+  let entry = null;
+  if (pn.ssrc === 'codex') entry = INDEX.entries['codex:' + pn.sid];
+  else if (pn.ssrc === 'agy') entry = INDEX.entries['agy:' + pn.sid];
+  else if (pn.cwd) entry = INDEX.entries[codexProject(pn.cwd) + '/' + pn.sid];
+  if (!entry) {
+    for (const v of Object.values(INDEX.entries)) {
+      if (v && v.id === pn.sid && (!pn.ssrc || (v.src || 'claude') === pn.ssrc)) { entry = v; break; }
+    }
+  }
+  return entry ? { mtime: entry.mtime || 0, project: entry.project || '', title: entry.title || '' }
+    : { mtime: 0, project: '', title: '' };
+}
+
+async function localConsolePanes() {
+  const panes = await tmuxPanes();
+  const now = Date.now();
+  const rows = await Promise.all(panes.map(async (pn) => {
+    let st = { kind: 'unknown', mode: '' };
+    try { st = paneState(await tmux(['capture-pane', '-p', '-e', '-t', pn.id])); } catch { /* */ }
+    const sinfo = sessionInfoOf(pn);
+    const tracked = trackLocalState(pn.id, st.kind, now, st.kind === 'idle' ? sinfo.mtime : 0);
+    const menu = st.kind === 'menu' ? bridgeNet.sanitizeMenu(st) : undefined;
+    return {
+      ...pn,
+      state: st.kind,
+      mode: st.mode || '',
+      stateSince: tracked.stateSince,
+      prevState: tracked.prevState,
+      sessionMtime: sinfo.mtime,
+      sessionProject: sinfo.project,
+      sessionTitle: sinfo.title,
+      ...(menu ? { menu } : {}),
+    };
+  }));
+  const alive = new Set(panes.map((p) => p.id));
+  for (const id of LOCAL_STATE.keys()) if (!alive.has(id)) LOCAL_STATE.delete(id);
+  return rows;
+}
+
+async function buildConsoleOverview() {
+  const [localPanes, mailboxes] = await Promise.all([
+    localConsolePanes(),
+    mailboxRows(readMailboxes(bridgeStateDir())),
+  ]);
+  const policy = bridgeNet.readPolicy();
+  const cfg = bridgeNet.readConfig();
+  const localId = cfg ? bridgeNet.machineId(cfg.key) : 'local';
+  const localName = (cfg && cfg.name) || os.hostname();
+  const room = {
+    joined: !!cfg,
+    address: cfg ? `${cfg.host}:${cfg.port}` : '',
+    name: localName,
+    machineId: cfg ? localId : '',
+    online: false,
+    hostingRelay: !!roomRuntime.relayServer,
+    relayPort: roomRuntime.relayPort || (cfg ? cfg.port : 7432),
+    managedByUi: !!roomRuntime.nodeAbort,
+    roomCode: cfg ? bridgeNet.formatRoomCode(`${cfg.host}:${cfg.port}`, cfg.group) : '',
+    suggestedHost: defaultAdvertiseHost(),
+    error: roomRuntime.nodeStatus.error || '',
+    nodes: [],
+  };
+  if (cfg) {
+    try {
+      const nodes = await bridgeNet.call(cfg, 'list');
+      if (Array.isArray(nodes)) {
+        room.online = nodes.some((n) => n.id === localId);
+        room.error = room.online ? '' : (roomRuntime.nodeStatus.error || '本机未上线，可点击「上线连接」或运行 agbridge up');
+        room.nodes = nodes.map((n) => ({
+          id: n.id,
+          name: n.name,
+          local: n.id === localId,
+          version: n.version || 1,
+          caps: n.caps || null,
+          agents: Array.isArray(n.agents) ? n.agents : [],
+          mailboxes: Array.isArray(n.mailboxes) ? n.mailboxes : [],
+        }));
+      }
+    } catch (e) {
+      room.error = '中转不可达：' + String(e.message || e);
+    }
+  }
+
+  // 聚合全网待审批/提问队列（本机 + 所有远端节点）
+  const pendingApprovals = [];
+  for (const pn of localPanes) {
+    if (pn.state === 'menu' && pn.menu) {
+      pendingApprovals.push({
+        host: '', hostName: localName, local: true,
+        target: pn.id, session: pn.session, agent: pn.ssrc || (pn.claude ? pn.cmd : ''),
+        cwd: pn.cwd, stateSince: pn.stateSince,
+        canApprove: true, canControl: true, menu: pn.menu,
+      });
+    }
+  }
+  for (const node of room.nodes) {
+    if (node.local) continue;
+    const canApprove = !!(node.caps && (node.caps.approve || node.caps.control));
+    const canControl = !!(node.caps && node.caps.control);
+    for (const ag of node.agents) {
+      if (ag.state === 'menu') {
+        pendingApprovals.push({
+          host: node.id, hostName: node.name, local: false,
+          target: ag.id, session: ag.session, agent: ag.agent,
+          cwd: ag.cwd, stateSince: ag.stateSince || 0,
+          canApprove, canControl,
+          oldNode: !node.version || node.version < 2,
+          menu: ag.menu || null,
+        });
+      }
+    }
+  }
+  pendingApprovals.sort((a, b) => (a.stateSince || 0) - (b.stateSince || 0));
+
+  return {
+    enabled: true,
+    ts: Date.now(),
+    local: {
+      id: localId, name: localName, online: room.online,
+      policy, panes: localPanes, mailboxes,
+    },
+    room,
+    pendingApprovals,
+  };
+}
+
+async function approveLocalPane(target, { choice, expectedQuestion }) {
+  if (!PANE_RE.test(target)) throw new Error('无效的目标窗格');
+  const vis = await tmux(['capture-pane', '-p', '-e', '-t', target]);
+  const st = paneState(vis);
+  if (st.kind !== 'menu') throw new Error('目标窗格已不在审批/提问菜单状态');
+  if (expectedQuestion && st.question && String(expectedQuestion) !== String(st.question)) {
+    throw new Error('审批内容已变化，请刷新后再确认');
+  }
+  if (st.nav) {
+    const idx = Number(choice);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= st.options.length) throw new Error('无效的菜单选项');
+    const cur = st.options.find((o) => o.sel)?.i ?? 0;
+    const diff = idx - cur;
+    const keys = [];
+    for (let k = 0; k < Math.abs(diff) && keys.length < 23; k++) keys.push(diff > 0 ? 'Down' : 'Up');
+    keys.push('Enter');
+    for (const k of keys) await tmux(['send-keys', '-t', target, k]);
+  } else {
+    const ch = String(choice ?? '');
+    const opt = st.options.find((o) => String(o.n) === ch);
+    if (!opt) throw new Error('无效的菜单选项');
+    await tmux(['send-keys', '-t', target, '-l', '--', String(opt.n)]);
+    if (st.enter) {
+      await new Promise((r) => setTimeout(r, 100));
+      await tmux(['send-keys', '-t', target, 'Enter']);
+    }
+  }
+  return { ok: true };
+}
+
 // ---------- HTTP ----------
 function sendJSON(res, obj, code = 200) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2174,6 +2479,219 @@ const server = http.createServer(async (req, res) => {
       catch (e) { sendJSON(res, { error: String(e.message || e).split('\n')[0] }, 500); }
       return;
     }
+    // ---- 总控台与跨机房间（仅管理员，受 TMUX_UI 控制）----
+    if (p === '/api/console/overview') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { enabled: false }, 403); return; }
+      sendJSON(res, await buildConsoleOverview());
+      return;
+    }
+    if (p === '/api/console/logs') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      const limit = Math.max(10, Math.min(300, +(url.searchParams.get('limit') || 150) || 150));
+      const bridge = getBridge();
+      const cfg = bridgeNet.readConfig();
+      const localId = cfg ? bridgeNet.machineId(cfg.key) : 'local';
+      const localName = (cfg && cfg.name) || os.hostname();
+      const sources = [{ machineId: localId, machineName: localName, entries: bridge.readLocalLogs(limit) }];
+      const machineNames = { [localId]: localName };
+      const remoteErrors = [];
+      let oldRelay = false;
+      if (cfg) {
+        try {
+          const nodes = await bridgeNet.call(cfg, 'list');
+          if (Array.isArray(nodes)) {
+            for (const n of nodes) machineNames[n.id] = n.name;
+            const selfOnline = nodes.some((n) => n.id === localId);
+            if (selfOnline) {
+              const peers = nodes.filter((n) => n.id !== localId && n.caps && n.caps.logs);
+              await Promise.all(peers.map(async (peer) => {
+                try {
+                  const r = await bridgeNet.call(cfg, 'logs', {
+                    key: cfg.key, host: peer.id, limit: Math.min(limit, 120),
+                  });
+                  if (r && Array.isArray(r.entries)) {
+                    sources.push({ machineId: peer.id, machineName: peer.name, entries: r.entries });
+                  }
+                } catch (e) {
+                  const msg = String(e.message || e);
+                  if (/不支持的网络请求/.test(msg)) oldRelay = true;
+                  else remoteErrors.push({ host: peer.name, error: msg });
+                }
+              }));
+            }
+          }
+        } catch { /* 中转不可达时仍返回本机日志 */ }
+      }
+      sendJSON(res, {
+        entries: bridge.mergeBridgeLogs(sources, machineNames, limit),
+        remoteErrors,
+        oldRelay,
+      });
+      return;
+    }
+    if (p === '/api/console/approve' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      const host = String(body.host || '').trim();
+      const target = String(body.target || '').trim();
+      const cfg = bridgeNet.readConfig();
+      const localId = cfg ? bridgeNet.machineId(cfg.key) : '';
+      try {
+        if (!host || host === localId) {
+          sendJSON(res, await approveLocalPane(target, body));
+        } else {
+          if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
+          const r = await bridgeNet.call(cfg, 'approve', {
+            key: cfg.key, host, target,
+            choice: body.choice, nav: !!body.nav, enter: !!body.enter,
+            expectedQuestion: String(body.expectedQuestion || ''),
+          });
+          sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
+        }
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/send' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      try {
+        const r = await getBridge().sendBridgeMessage({
+          to: String(body.to || '').trim(),
+          kind: String(body.kind || 'note'),
+          re: String(body.re || '').trim(),
+          body: String(body.body || ''),
+          from: String(body.from || 'human'),
+          now: !!body.now,
+        });
+        sendJSON(res, { ok: true, ...r });
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/remote/pane') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      const host = url.searchParams.get('host') || '';
+      const t = url.searchParams.get('t') || '';
+      const lines = Math.max(50, Math.min(1000, +(url.searchParams.get('lines') || 200) || 200));
+      const cfg = bridgeNet.readConfig();
+      if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
+      if (!host || !PANE_RE.test(t)) { sendJSON(res, { error: 'bad request' }, 400); return; }
+      try {
+        const r = await bridgeNet.call(cfg, 'capture', { key: cfg.key, host, target: t, lines });
+        sendJSON(res, r);
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/remote/input' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      const host = String(body.host || '').trim();
+      const t = String(body.t || '').trim();
+      const text = typeof body.text === 'string' ? body.text : '';
+      const keys = Array.isArray(body.keys) ? body.keys.map(String) : [];
+      const cfg = bridgeNet.readConfig();
+      if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
+      if (!host || !PANE_RE.test(t) || text.length > 10000 || keys.length > 24 ||
+          keys.some((k) => !TMUX_KEYS.has(k)) || (!text && !keys.length)) {
+        sendJSON(res, { error: 'bad request' }, 400); return;
+      }
+      try {
+        const r = await bridgeNet.call(cfg, 'input', { key: cfg.key, host, target: t, text, keys });
+        sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/remote/session' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      const host = String(body.host || '').trim();
+      const action = String(body.action || '');
+      const cfg = bridgeNet.readConfig();
+      if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
+      if (!host || (action !== 'start' && action !== 'stop')) {
+        sendJSON(res, { error: 'bad request' }, 400); return;
+      }
+      try {
+        const r = await bridgeNet.call(cfg, action, {
+          key: cfg.key, host,
+          session: String(body.session || '').trim(),
+          agent: String(body.agent || '').trim(),
+          cwd: String(body.cwd || '').trim(),
+        });
+        sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/policy') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      if (req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+        try {
+          const policy = bridgeNet.writePolicy(body);
+          sendJSON(res, { ok: true, policy });
+        } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+        return;
+      }
+      sendJSON(res, { ok: true, policy: bridgeNet.readPolicy() });
+      return;
+    }
+    if (p === '/api/console/room' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      const action = String(body.action || '');
+      try {
+        if (action === 'create') {
+          const port = Math.round(Number(body.port || 7432));
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+            sendJSON(res, { error: '端口需在 1024–65535 之间' }, 400); return;
+          }
+          const adv = String(body.advertiseHost || defaultAdvertiseHost()).trim();
+          const name = String(body.name || os.hostname()).trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'node';
+          const { group } = await startEmbeddedRelay(port);
+          const address = `${adv}:${port}`;
+          const id = await bridgeNet.join(address, name, group, { replace: true });
+          writeUiRoom({ hostRelay: true, relayPort: port, relayAddress: address, autoConnect: true });
+          const cfg = bridgeNet.readConfig();
+          startEmbeddedNode(cfg);
+          sendJSON(res, { ok: true, id, address, name, roomCode: bridgeNet.formatRoomCode(address, group) });
+          return;
+        }
+        if (action === 'join') {
+          const parsed = bridgeNet.parseRoomCode(body.roomCode);
+          const name = String(body.name || os.hostname()).trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'node';
+          await stopEmbeddedRelay();
+          const id = await bridgeNet.join(parsed.address, name, parsed.group, { replace: true });
+          writeUiRoom({ hostRelay: false, autoConnect: true });
+          const cfg = bridgeNet.readConfig();
+          startEmbeddedNode(cfg);
+          sendJSON(res, { ok: true, id, address: parsed.address, name });
+          return;
+        }
+        if (action === 'connect') {
+          const cfg = bridgeNet.readConfig();
+          if (!cfg) { sendJSON(res, { error: '本机尚未配置房间' }, 400); return; }
+          writeUiRoom({ ...(readUiRoom() || {}), autoConnect: true });
+          startEmbeddedNode(cfg);
+          sendJSON(res, { ok: true });
+          return;
+        }
+        if (action === 'leave') {
+          stopEmbeddedNode();
+          await stopEmbeddedRelay();
+          removeUiRoom();
+          bridgeNet.leave();
+          sendJSON(res, { ok: true });
+          return;
+        }
+        sendJSON(res, { error: '未知房间操作' }, 400);
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
     sendJSON(res, { error: 'not found' }, 404);
   } catch (e) {
     sendJSON(res, { error: e.message }, 500);
@@ -2190,8 +2708,9 @@ module.exports = {
   saveIndex, saveBlobs, // 供测试强制落盘（生产走 3s 防抖）
   redactSecrets, // /api/file 预览脱敏
   stripAnsi, paneState, bindPanes, // tmux 桥接的纯函数
-  tmuxPaste, // 往窗格灌文本（括号粘贴），agbridge 复用
+  tmuxPaste, TMUX_KEYS, // 往窗格灌文本（括号粘贴）与具名键白名单，agbridge 复用
   parseMeminfo, parseProcStat, subtreeRss, sysSnapshot, // 服务器状态
+  trackLocalState, defaultAdvertiseHost, // 总控台状态追踪
 };
 
 if (require.main === module) {
@@ -2216,9 +2735,13 @@ if (require.main === module) {
     if (!SECURE_COOKIE) console.log('  （SECURE_COOKIE=0：cookie 不带 Secure，仅供本地 http 调试）');
     // 启动后台预热索引（不阻塞 listen 回调），首个请求即可命中缓存
     setTimeout(() => { try { refreshIndex(true); } catch { /* */ } }, 100).unref?.();
+    if (TMUX_UI) bootUiRoom().catch(() => {});
   });
   // 退出前把索引与 blob 落盘（pm2 stop / Ctrl-C）
-  const flush = () => { try { saveIndex(); if (blobsDirty) saveBlobs(); } finally { process.exit(0); } };
+  const flush = () => {
+    shutdownUiRoom().catch(() => {});
+    try { saveIndex(); if (blobsDirty) saveBlobs(); } finally { process.exit(0); }
+  };
   process.on('SIGINT', flush);
   process.on('SIGTERM', flush);
 }
@@ -2934,11 +3457,136 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
 /* 终端网格对齐：全角/制表线的字宽修正量由前端 termCellCSS() 实测后写进 --lsw/--lsb */
 .termscr pre .tw{letter-spacing:var(--lsw,0px)}
 .termscr pre .tb{letter-spacing:var(--lsb,0px)}
+/* 总控台（多终端审批 / 卡片树 / 通信流 / 房间与权限） */
+#termBtn{position:relative}
+#termBtn .tbadge{position:absolute;top:-3px;right:-3px;min-width:15px;height:15px;padding:0 4px;
+  border-radius:999px;background:var(--warn);color:#fff;font-size:10px;font-weight:700;
+  line-height:15px;text-align:center;box-shadow:0 0 0 2px var(--panel);pointer-events:none}
+.ccwrap{max-width:1280px;margin:0 auto}
+.cc-head{justify-content:space-between}
+.cc-head-l,.cc-head-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cc-rpill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;
+  font-size:11.5px;font-weight:560;background:var(--field);color:var(--ink-2);border:1px solid var(--line)}
+.cc-rpill.on{background:var(--ok-soft);color:var(--ok);border-color:transparent}
+.cc-rpill.err{background:var(--danger-soft);color:var(--danger);border-color:transparent}
+.cc-rpill .rdot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.cc-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+  padding:14px 16px;margin-bottom:12px;box-shadow:var(--shadow-xs)}
+.cc-panel-grid{display:grid;grid-template-columns:1fr 1.2fr;gap:16px}
+.cc-panel h4{margin:0 0 10px;font-size:13px;font-weight:650;color:var(--ink);display:flex;align-items:center;gap:8px}
+.cc-checks{display:flex;flex-direction:column;gap:8px}
+.cc-chk{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--ink);cursor:pointer;line-height:1.4}
+.cc-chk input{margin-top:3px;accent-color:var(--accent);flex:none}
+.cc-chk small{display:block;font-size:11px;color:var(--muted)}
+.cc-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.cc-row input,.cc-row select,.cc-send select,.cc-send input{border:1px solid var(--line);background:var(--field);
+  color:var(--ink);border-radius:8px;padding:6px 9px;font-size:12px;outline:none;min-width:0}
+.cc-row input:focus,.cc-row select:focus,.cc-send textarea:focus{border-color:var(--accent);background:var(--panel)}
+.cc-code{display:flex;align-items:center;gap:6px;background:var(--field);border:1px solid var(--line);
+  border-radius:9px;padding:6px 10px;font:11.5px/1.4 var(--font-mono);color:var(--ink-2);margin-top:8px}
+.cc-code span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cc-subbox{border:1px solid var(--line);border-radius:11px;padding:10px 12px;background:var(--panel-subtle);margin-top:8px}
+.cc-subbox b{display:block;font-size:12px;margin-bottom:6px;color:var(--ink)}
+.cc-note{font-size:11.5px;color:var(--muted);margin-top:6px;line-height:1.45}
+.cc-note.err{color:var(--danger)}
+.cc-note.ok{color:var(--ok)}
+.cc-mtabs{display:none;gap:6px;margin-bottom:12px;background:var(--panel);border:1px solid var(--line);
+  border-radius:11px;padding:4px}
+.cc-mtabs button{flex:1;border:0;background:transparent;color:var(--ink-2);border-radius:8px;
+  padding:7px 8px;font-size:12.5px;font-weight:560;cursor:pointer;transition:background .12s,color .12s}
+.cc-mtabs button.on{background:var(--accent);color:#fff}
+.cc-pending{background:var(--warn-soft);border:1px solid var(--warn);border-radius:14px;
+  padding:12px 14px;margin-bottom:12px}
+.cc-pending-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:13px;font-weight:650;color:var(--warn);margin-bottom:10px}
+.cc-ap-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
+.cc-ap-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 13px;
+  box-shadow:var(--shadow-xs)}
+.cc-ap-meta{font-size:11.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px}
+.cc-ap-meta b{color:var(--ink);font-size:12.5px}
+.cc-ap-q{font-size:12.5px;font-weight:560;color:var(--ink);margin-bottom:8px;line-height:1.45;word-break:break-word}
+.cc-grid{display:grid;grid-template-columns:minmax(320px,1.08fr) minmax(320px,1fr);gap:14px;align-items:start}
+.cc-col-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;
+  font-size:12.5px;font-weight:650;color:var(--ink-2)}
+.cc-node{background:var(--panel);border:1px solid var(--line);border-radius:13px;margin-bottom:10px;
+  overflow:hidden;box-shadow:var(--shadow-xs)}
+.cc-node>summary{padding:10px 13px;font-size:12.5px;font-weight:620;color:var(--ink);
+  background:var(--panel-subtle);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cc-node-caps{margin-left:auto;display:flex;gap:4px;flex-wrap:wrap}
+.cc-cap{font-size:10.5px;padding:1px 6px;border-radius:6px;background:var(--field);color:var(--muted);
+  border:1px solid var(--line);font-weight:520}
+.cc-cap.on{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-ring)}
+.cc-cards{padding:8px 10px 10px;display:flex;flex-direction:column;gap:8px}
+.cc-card{border:1px solid var(--line);border-radius:11px;padding:10px 12px;background:var(--bg);
+  transition:border-color .15s,background .15s}
+.cc-card:hover{border-color:var(--accent);background:var(--panel)}
+.cc-card.st-menu{border-color:var(--warn);background:var(--panel)}
+.cc-card.st-stopped{border-color:var(--accent-ring)}
+.cc-card-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.cc-st{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:620;
+  padding:2px 8px;border-radius:999px;font-variant-numeric:tabular-nums}
+.cc-st::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.cc-st.busy{background:var(--ok-soft);color:var(--ok)}
+.cc-st.busy::before{animation:lpulse 1.5s ease-in-out infinite}
+.cc-st.menu{background:var(--warn-soft);color:var(--warn)}
+.cc-st.idle{background:var(--field);color:var(--ink-2)}
+.cc-st.unknown{background:var(--field);color:var(--muted)}
+.cc-st.offline{background:var(--danger-soft);color:var(--danger)}
+.cc-fresh{font-size:10.5px;font-weight:650;padding:1px 7px;border-radius:999px;
+  background:var(--accent);color:#fff;cursor:pointer;border:0}
+.cc-card-t{font-size:13px;font-weight:620;color:var(--ink);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cc-card-r{font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;gap:6px 10px;flex-wrap:wrap;align-items:center}
+.cc-card-r .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.cc-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.cc-acts button{border:1px solid var(--line);background:var(--panel);color:var(--ink-2);
+  border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:520;cursor:pointer;
+  transition:border-color .12s,color .12s,background .12s}
+.cc-acts button:hover:not(:disabled){border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.cc-acts button.danger:hover:not(:disabled){border-color:var(--danger);color:var(--danger);background:var(--danger-soft)}
+.cc-acts button:disabled{opacity:.45;cursor:not-allowed}
+.cc-feed{background:var(--panel);border:1px solid var(--line);border-radius:13px;
+  display:flex;flex-direction:column;box-shadow:var(--shadow-xs);overflow:hidden}
+.cc-feed-bar{padding:9px 12px;border-bottom:1px solid var(--line);background:var(--panel-subtle);
+  display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}
+.cc-feed-bar select{border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  border-radius:7px;padding:4px 8px;font-size:12px;max-width:180px}
+.cc-logs{max-height:560px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.cc-log{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);font-size:12px}
+.cc-log.flash{box-shadow:0 0 0 2px var(--accent)}
+.cc-log-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;font-size:11.5px;color:var(--muted)}
+.cc-log-hd b{color:var(--ink);font-weight:620}
+.cc-kind{font-size:10.5px;font-weight:650;padding:1px 6px;border-radius:999px;text-transform:uppercase}
+.cc-kind.ask{background:var(--accent-soft);color:var(--accent)}
+.cc-kind.reply{background:var(--ok-soft);color:var(--ok)}
+.cc-kind.note{background:var(--field);color:var(--muted)}
+.cc-lstat{font-size:10.5px;padding:1px 6px;border-radius:999px;background:var(--field);color:var(--muted)}
+.cc-lstat.queued{background:var(--warn-soft);color:var(--warn)}
+.cc-lstat.error,.cc-lstat.timeout,.cc-lstat.gone{background:var(--danger-soft);color:var(--danger)}
+.cc-re{border:0;background:transparent;color:var(--accent);font:inherit;cursor:pointer;padding:0;text-decoration:underline}
+.cc-log-body{white-space:pre-wrap;word-break:break-word;line-height:1.5;color:var(--ink);font-size:12.5px}
+.cc-log-body.clamped{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.cc-log-ft{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:11px;color:var(--muted)}
+.cc-log-ft button{border:0;background:transparent;color:var(--accent);font-size:11.5px;cursor:pointer;padding:0}
+.cc-send{border-top:1px solid var(--line);padding:10px 12px;background:var(--panel-subtle);display:flex;flex-direction:column;gap:7px}
+.cc-send-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.cc-send textarea{width:100%;min-height:54px;max-height:140px;resize:vertical;border:1px solid var(--line);
+  border-radius:9px;background:var(--panel);color:var(--ink);padding:8px 10px;font-size:12.5px;outline:none;font-family:inherit}
+.cc-empty{padding:24px 12px;text-align:center;color:var(--muted);font-size:12.5px}
+@media (max-width:900px){
+  .cc-panel-grid,.cc-grid{grid-template-columns:1fr}
+  .cc-mtabs{display:flex}
+  .ccwrap[data-mtab="overview"] .cc-feed,.ccwrap[data-mtab="overview"] #ccRoomPanel{display:none !important}
+  .ccwrap[data-mtab="feed"] .cc-tree,.ccwrap[data-mtab="feed"] #ccPending,.ccwrap[data-mtab="feed"] #ccRoomPanel,.ccwrap[data-mtab="feed"] #sysbar,.ccwrap[data-mtab="feed"] #ccNewBox{display:none !important}
+  .ccwrap[data-mtab="room"] .cc-tree,.ccwrap[data-mtab="room"] .cc-feed,.ccwrap[data-mtab="room"] #ccPending,.ccwrap[data-mtab="room"] #sysbar,.ccwrap[data-mtab="room"] #ccNewBox{display:none !important}
+  .ccwrap[data-mtab="room"] #ccRoomPanel{display:block !important}
+  .cc-logs{max-height:none}
+}
 @media (max-width:720px){
   #composer{padding:8px 10px 6px}
   .termbar{padding-left:46px}
   .termscr{max-height:calc(100vh - 260px);max-height:calc(100dvh - 260px)}
   .termscr pre{font-size:11px}
+  .cc-ap-list{grid-template-columns:1fr}
 }
 </style></head><body>
 

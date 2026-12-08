@@ -23,7 +23,7 @@ const crypto = require('node:crypto');
 const network = require('./bridge-network.js');
 const { readMailboxes, mailboxRows, submitMail } = require('./bridge-mailboxes.js');
 const { execFile, spawn } = require('child_process');
-const { paneState, tmuxPaste } = require(path.join(__dirname, '..', 'server.js'));
+const { paneState, tmuxPaste, TMUX_KEYS } = require(path.join(__dirname, '..', 'server.js'));
 
 // 状态目录按系统账号的 home（/etc/passwd）定，不看 $HOME：多账号 claude 各自改了 HOME，
 // codex 用的是 /root，编号和日志必须共用一份，否则 log 互相看不见、编号也可能撞
@@ -100,9 +100,35 @@ async function panes(foregroundOnly = false) {
   });
 }
 
+function createStateTracker() {
+  const map = new Map();
+  return {
+    update(id, state, now = Date.now(), fallbackSince = 0) {
+      let rec = map.get(id);
+      if (!rec) {
+        rec = { state, stateSince: fallbackSince > 0 ? fallbackSince : now, prevState: '' };
+        map.set(id, rec);
+      } else if (rec.state !== state) {
+        rec.prevState = rec.state;
+        rec.state = state;
+        rec.stateSince = now;
+      }
+      return { stateSince: rec.stateSince, prevState: rec.prevState };
+    },
+    prune(aliveIds) {
+      const keep = aliveIds instanceof Set ? aliveIds : new Set(aliveIds);
+      for (const id of map.keys()) if (!keep.has(id)) map.delete(id);
+    },
+  };
+}
+
+async function captureState(id) {
+  try { return paneState(await tmux(['capture-pane', '-p', '-e', '-t', id])); }
+  catch { return { kind: 'gone', mode: '' }; }
+}
+
 async function stateOf(id) {
-  try { return paneState(await tmux(['capture-pane', '-p', '-e', '-t', id])).kind; }
-  catch { return 'gone'; }
+  return (await captureState(id)).kind;
 }
 
 // 窗格在信封里叫什么：agent 名唯一就用 agent 名（codex），同类有多个（两个 claude）用会话名，
@@ -201,16 +227,213 @@ function readBody(opt, rest) {
   return joined;
 }
 
-async function agentRows(foregroundOnly = false) {
+async function agentRows(foregroundOnly = false, tracker = null) {
   const all = await panes(foregroundOnly);
-  return Promise.all(all.filter(p => p.agent).map(async p => ({
-    id: p.id, session: p.session, agent: p.agent, state: await stateOf(p.id), cwd: p.cwd
-  })));
+  const agents = all.filter(p => p.agent);
+  const now = Date.now();
+  const rows = await Promise.all(agents.map(async p => {
+    const st = await captureState(p.id);
+    const meta = tracker ? tracker.update(p.id, st.kind, now) : {};
+    const row = {
+      id: p.id, session: p.session, agent: p.agent, state: st.kind, cwd: p.cwd,
+      ...(meta.stateSince ? { stateSince: meta.stateSince } : {}),
+      ...(meta.prevState ? { prevState: meta.prevState } : {}),
+      ...(st.mode ? { mode: st.mode } : {}),
+    };
+    if (st.kind === 'menu') {
+      const menu = network.sanitizeMenu(st);
+      if (menu) row.menu = menu;
+    }
+    return row;
+  }));
+  if (tracker) tracker.prune(agents.map(p => p.id));
+  return rows;
 }
 
-async function discoverMembers(foregroundOnly = false) {
-  const [agents, mailboxes] = await Promise.all([agentRows(foregroundOnly), mailboxRows(readMailboxes(HOME))]);
-  return { agents, mailboxes };
+async function discoverMembers(foregroundOnly = false, options = {}) {
+  const [agents, mailboxes] = await Promise.all([
+    agentRows(foregroundOnly, options.tracker || null),
+    mailboxRows(readMailboxes(HOME)),
+  ]);
+  const caps = network.readPolicy(options.cliDefaults || {});
+  return { agents, mailboxes, caps, version: network.PROTOCOL_VERSION };
+}
+
+function readLocalLogs(limit = 150) {
+  const max = Math.max(1, Math.min(500, Number(limit) || 150));
+  let raw = '';
+  try { raw = fs.readFileSync(LOG, 'utf8'); } catch { return []; }
+  const lines = raw.trim().split('\n').filter(Boolean);
+  const out = [];
+  for (let i = Math.max(0, lines.length - max); i < lines.length; i++) {
+    try {
+      const o = JSON.parse(lines[i]);
+      if (o && typeof o === 'object') out.push(o);
+    } catch { /* 忽略损坏行 */ }
+  }
+  return out;
+}
+
+const STATUS_RANK = { queued: 1, error: 2, timeout: 3, gone: 3, sent: 4 };
+function formatAddr(addr, machineNames) {
+  const s = String(addr || '');
+  const idx = s.indexOf('/');
+  if (idx > 0) {
+    const host = s.slice(0, idx);
+    if (machineNames && machineNames[host]) return machineNames[host] + '/' + s.slice(idx + 1);
+  }
+  return s;
+}
+
+function mergeBridgeLogs(sources, machineNames = {}, limit = 200) {
+  const byId = new Map();
+  let anon = 0;
+  for (const src of sources || []) {
+    const mName = src.machineName || src.machineId || '';
+    for (const e of src.entries || []) {
+      if (!e || typeof e !== 'object') continue;
+      const key = e.id ? String(e.id) : `anon-${++anon}`;
+      const ts = String(e.ts || '');
+      const status = String(e.status || 'sent');
+      const rank = STATUS_RANK[status] || 2;
+      const prev = byId.get(key);
+      if (!prev) {
+        byId.set(key, {
+          id: e.id || key,
+          ts,
+          queuedTs: status === 'queued' ? ts : '',
+          from: String(e.from || ''),
+          fromLabel: formatAddr(e.from, machineNames),
+          to: String(e.to || ''),
+          toName: String(e.toName || e.to || ''),
+          toLabel: formatAddr(e.toName || e.to, machineNames),
+          toSession: String(e.toSession || ''),
+          kind: String(e.kind || 'note'),
+          re: String(e.re || ''),
+          body: String(e.body || ''),
+          status,
+          rank,
+          waitedMs: Number(e.waitedMs) || 0,
+          error: String(e.error || ''),
+          lastState: String(e.lastState || ''),
+          machines: mName ? [mName] : [],
+        });
+      } else {
+        if (mName && !prev.machines.includes(mName)) prev.machines.push(mName);
+        if (status === 'queued' && (!prev.queuedTs || (ts && ts < prev.queuedTs))) prev.queuedTs = ts;
+        if (rank > prev.rank || (rank === prev.rank && ts > prev.ts)) {
+          prev.status = status;
+          prev.rank = rank;
+          if (ts) prev.ts = ts;
+          if (Number(e.waitedMs) > 0) prev.waitedMs = Number(e.waitedMs);
+          if (e.error) prev.error = String(e.error);
+          if (e.lastState) prev.lastState = String(e.lastState);
+        }
+        // 跨机消息发件机记的是「人类名→目标机器/目标」，收件机记的是「机器ID/发件→本机名」，合并两边信息
+        const curFrom = String(e.from || '');
+        if (curFrom.includes('/') && !prev.from.includes('/')) {
+          prev.from = curFrom;
+          prev.fromLabel = formatAddr(curFrom, machineNames);
+        }
+        const curTo = String(e.toName || e.to || '');
+        if (curTo.includes('/') && !prev.toName.includes('/')) {
+          prev.toName = curTo;
+          prev.toLabel = formatAddr(curTo, machineNames);
+        }
+        if (!prev.body && e.body) prev.body = String(e.body);
+      }
+    }
+  }
+  const list = [...byId.values()].map(({ rank, ...item }) => item);
+  list.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+  return list.slice(0, Math.max(1, Math.min(500, Number(limit) || 200)));
+}
+
+function createNodeHandlers(cliDefaults = {}) {
+  return {
+    manage: (method, data) => {
+      if (!network.readPolicy(cliDefaults).manage) {
+        throw new Error('目标机未开启远程会话管理，请运行 agbridge up --allow-manage 或在终端页权限设置中勾选');
+      }
+      return manageSession(method, data, true);
+    },
+    approve: async (data) => {
+      const policy = network.readPolicy(cliDefaults);
+      if (!policy.approve && !policy.control) {
+        throw new Error('目标机未开启跨机审批权限，请在目标机终端页「房间与权限」中勾选');
+      }
+      const target = String(data?.target || '');
+      if (!/^%\d+$/.test(target)) throw new Error('无效的目标窗格');
+      const live = (await panes(true)).find(p => p.id === target && p.agent);
+      if (!live) throw new Error('目标窗格不存在或当前不是运行中的 agent');
+      const st = await captureState(target);
+      if (st.kind !== 'menu') throw new Error('目标窗格已不在审批/提问菜单状态');
+      if (data?.expectedQuestion && st.question && String(data.expectedQuestion) !== String(st.question)) {
+        throw new Error('审批菜单内容已变化，请刷新后再确认');
+      }
+      if (st.nav) {
+        const idx = Number(data?.choice);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= st.options.length) throw new Error('无效的菜单选项');
+        const cur = st.options.find(o => o.sel)?.i ?? 0;
+        const diff = idx - cur;
+        const keys = [];
+        for (let k = 0; k < Math.abs(diff) && keys.length < 23; k++) keys.push(diff > 0 ? 'Down' : 'Up');
+        keys.push('Enter');
+        for (const k of keys) await tmux(['send-keys', '-t', target, k]);
+      } else {
+        const choice = String(data?.choice ?? '');
+        const opt = st.options.find(o => String(o.n) === choice);
+        if (!opt) throw new Error('无效的菜单选项');
+        await tmux(['send-keys', '-t', target, '-l', '--', String(opt.n)]);
+        if (st.enter) {
+          await sleep(100);
+          await tmux(['send-keys', '-t', target, 'Enter']);
+        }
+      }
+      return { ok: true };
+    },
+    capture: async (data) => {
+      if (!network.readPolicy(cliDefaults).control) {
+        throw new Error('目标机未开启跨机查看终端权限，请在目标机终端页「房间与权限」中勾选');
+      }
+      const target = String(data?.target || '');
+      if (!/^%\d+$/.test(target)) throw new Error('无效的目标窗格');
+      let lines = Number(data?.lines || 200);
+      if (!Number.isFinite(lines)) lines = 200;
+      lines = Math.max(50, Math.min(1000, Math.round(lines)));
+      const vis = await tmux(['capture-pane', '-p', '-e', '-t', target]);
+      const state = paneState(vis);
+      const text = await tmux(['capture-pane', '-p', '-e', '-t', target, '-S', '-' + lines]);
+      return { text, state };
+    },
+    input: async (data) => {
+      if (!network.readPolicy(cliDefaults).control) {
+        throw new Error('目标机未开启跨机终端控制权限，请在目标机终端页「房间与权限」中勾选');
+      }
+      const target = String(data?.target || '');
+      const text = typeof data?.text === 'string' ? data.text : '';
+      const keys = Array.isArray(data?.keys) ? data.keys.map(String) : [];
+      if (!/^%\d+$/.test(target) || text.length > MAX_LEN || keys.length > 24 ||
+          keys.some(k => !TMUX_KEYS.has(k)) || (!text && !keys.length)) {
+        throw new Error('无效的按键输入请求');
+      }
+      if (text && text.length <= 3 && !/[\r\n]/.test(text)) {
+        await tmux(['send-keys', '-t', target, '-l', '--', text]);
+      } else if (text) {
+        await tmuxPaste(target, text);
+      }
+      if (text && keys.length) await sleep(200);
+      for (const k of keys) await tmux(['send-keys', '-t', target, k]);
+      return { ok: true };
+    },
+    logs: async (data) => {
+      if (!network.readPolicy(cliDefaults).logs) {
+        throw new Error('目标机未共享通信记录');
+      }
+      const limit = Math.max(1, Math.min(300, Number(data?.limit) || 100));
+      return { entries: readLocalLogs(limit) };
+    },
+  };
 }
 
 async function cmdList(opt) {
@@ -338,6 +561,42 @@ async function cmdSession(opt) {
     const address = host ? host + '/' + result.pane : result.pane;
     console.log(`${result.ready ? '已启动' : '会话已创建，等待 agent 启动'} ${target} (${address})`);
   } else console.log('已关闭 ' + target);
+}
+
+async function sendBridgeMessage({ to, kind = 'note', re = '', body = '', from = 'human', now = false, sync = false }) {
+  if (!to || !KINDS.has(kind)) throw new Error('无效的收件人或消息类型');
+  if (kind === 'reply' && !/^[\w.-]+-\d+$/.test(re)) throw new Error('reply 需要有效的被回复编号');
+  const text = String(body || '').trim();
+  if (!text) throw new Error('正文为空');
+  if (text.length > MAX_LEN) throw new Error(`正文超过 ${MAX_LEN} 字`);
+  const sender = String(from || 'human').trim() || 'human';
+  if (to.includes('/')) {
+    const config = network.readConfig();
+    if (!config) throw new Error('本机尚未加入跨机房间');
+    const [host, target, ...extra] = to.split('/');
+    if (!host || !target || extra.length) throw new Error('跨机地址格式为 机器/agent');
+    const id = 'net-' + crypto.randomBytes(8).readBigUInt64BE().toString();
+    const message = { id, from: sender, kind, re: kind === 'reply' ? re : '', body: text };
+    const { status } = await network.call(config, 'send', {
+      key: config.key, host, target, message, sync: !!sync, now: !!now,
+    });
+    logLine({ ...message, from: sender, toName: to, status });
+    return { status, id, to };
+  }
+  const mailboxes = readMailboxes(HOME);
+  const all = await panes();
+  const mailbox = resolveMailbox(mailboxes, all, to);
+  if (mailbox) {
+    const id = 'mail-' + BigInt('0x' + crypto.randomBytes(12).toString('hex'));
+    const { status } = await deliverMailbox(mailbox, { id, from: sender, kind, re: kind === 'reply' ? re : '', body: text });
+    return { status, id, to };
+  }
+  const dst = resolveTo(all, to, '');
+  const id = nextSeq(sender);
+  const m = { id, from: sender, to: dst.id, toName: nameOf(all, dst), toSession: dst.session,
+    kind, re: kind === 'reply' ? re : '', body: text };
+  const { status } = await dispatch(m, { now: !!now, sync: !!sync });
+  return { status, id, to: dst.session };
 }
 
 async function cmdSend(opt) {
@@ -501,8 +760,14 @@ async function main() {
   if (cmd === 'up') {
     const config = network.readConfig();
     if (!config) throw new Error('请先运行 agbridge join <中转地址:端口> [机器名]');
-    const manage = opt['allow-manage'] ? (method, data) => manageSession(method, data, true) : undefined;
-    return network.runNode(config, () => discoverMembers(true), receiveRemote, manage);
+    const cliDefaults = {};
+    if (opt['allow-manage']) cliDefaults.manage = true;
+    if (opt['allow-approve']) cliDefaults.approve = true;
+    if (opt['allow-control']) cliDefaults.control = true;
+    const tracker = createStateTracker();
+    const handlers = createNodeHandlers(cliDefaults);
+    return network.runNode(config, () => discoverMembers(true, { tracker, cliDefaults }),
+      receiveRemote, handlers.manage, handlers);
   }
   if (cmd === 'list' || cmd === 'ls') return cmdList(opt);
   if (cmd === 'send') return cmdSend(opt);
@@ -513,4 +778,8 @@ async function main() {
 }
 
 if (require.main === module) main().catch((e) => { console.error(String(e.message || e)); process.exit(1); });
-module.exports = { envelope, resolveTo, parseArgs, nameOf };
+module.exports = {
+  envelope, resolveTo, parseArgs, nameOf,
+  createStateTracker, discoverMembers, receiveRemote, createNodeHandlers,
+  readLocalLogs, mergeBridgeLogs, sendBridgeMessage,
+};
