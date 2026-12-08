@@ -30,6 +30,11 @@ const { paneState, tmuxPaste, TMUX_KEYS } = require(path.join(__dirname, '..', '
 const HOME = process.env.AGBRIDGE_DIR || path.join(os.userInfo().homedir, '.agent-bridge');
 const SEQ = path.join(HOME, 'seq.json');
 const LOG = path.join(HOME, 'log.jsonl');
+const CANCEL_FILE = path.join(HOME, 'cancelled.json');
+const CANCEL_TTL_MS = 2 * 60 * 60e3;
+const HUMAN_INBOX = 'human';
+const MSG_ID_RE = /^[A-Za-z0-9._-]{1,80}$/;
+const cancelledIds = new Set();
 const AGENT_RE = /(^|\/|\s)(claude|codex|antigravity|agy|gemini|hearth|firekeeper|experience(?:-main)?)(\s|$|\.js|\.mjs)/i;
 const START_AGENTS = new Set(['claude', 'codex', 'agy']);
 const SESSION_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,49}$/;
@@ -176,6 +181,56 @@ function logLine(o) {
   fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), ...o }) + '\n');
 }
 
+function readCancelledMap() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CANCEL_FILE, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch { return {}; }
+}
+
+function isCancelled(id) {
+  if (!id) return false;
+  const key = String(id);
+  if (cancelledIds.has(key)) return true;
+  const map = readCancelledMap();
+  const ts = map[key];
+  return typeof ts === 'number' && Date.now() - ts < CANCEL_TTL_MS;
+}
+
+function markCancelled(id) {
+  const key = String(id || '').trim();
+  if (!MSG_ID_RE.test(key)) throw new Error('无效的消息编号');
+  cancelledIds.add(key);
+  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const map = readCancelledMap();
+  for (const [k, v] of Object.entries(map)) {
+    if (typeof v !== 'number' || now - v >= CANCEL_TTL_MS) delete map[k];
+  }
+  map[key] = now;
+  const tmp = CANCEL_FILE + '.' + crypto.randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify(map) + '\n', { flag: 'wx', mode: 0o600 });
+  fs.renameSync(tmp, CANCEL_FILE);
+  return key;
+}
+
+function cancelDelivery(id, meta = {}) {
+  const key = markCancelled(id);
+  logLine({
+    id: key,
+    ...(meta.from ? { from: String(meta.from) } : {}),
+    ...(meta.toName ? { toName: String(meta.toName) } : {}),
+    ...(meta.kind ? { kind: String(meta.kind) } : {}),
+    status: 'cancelled',
+  });
+  return { ok: true, id: key, status: 'cancelled' };
+}
+
+function deliverHuman({ id, from, kind, re, body }) {
+  logLine({ id, from, to: HUMAN_INBOX, toName: HUMAN_INBOX, kind, re: re || '', body, status: 'sent', inbox: HUMAN_INBOX });
+  return { status: 'sent' };
+}
+
 function envelope(m) {
   const head = [`#${m.id}`, `from=${m.from}`, `to=${m.toName}`, `kind=${m.kind}`];
   if (m.re) head.push(`re=${m.re}`);
@@ -186,15 +241,19 @@ function envelope(m) {
 // 逐字打的话 codex 靠按键间隔猜粘贴，几百字的正文它嚼完之前补的 Enter 全被当成换行吞掉，
 // 消息就一直挂在输入框里不发；括号粘贴有明确结束标记，紧跟的 Enter 才是一次干净的回车
 async function deliver(m, opt, t0 = Date.now()) {
+  if (isCancelled(m.id)) return { status: 'cancelled' };
   let st = await stateOf(m.to);
   while (!opt.now && st !== 'idle' && st !== 'gone') {
+    if (isCancelled(m.id)) return { status: 'cancelled' };
     if (Date.now() - t0 > WAIT_MAX_MS) {
       logLine({ ...m, status: 'timeout', lastState: st });
       throw new Error(`等了半小时对方一直「${st}」，放弃：#${m.id}`);
     }
     await sleep(POLL_MS);
+    if (isCancelled(m.id)) return { status: 'cancelled' };
     st = await stateOf(m.to);
   }
+  if (isCancelled(m.id)) return { status: 'cancelled' };
   if (st === 'gone') { logLine({ ...m, status: 'gone' }); throw new Error(`窗格 ${m.to} 已不存在`); }
   if (m.remotePane) {
     const current = (await panes(true)).find(p => p.id === m.to);
@@ -207,6 +266,7 @@ async function deliver(m, opt, t0 = Date.now()) {
   await sleep(200);
   await tmux(['send-keys', '-t', m.to, 'Enter']);
   logLine({ ...m, status: 'sent', waitedMs: Date.now() - t0 });
+  return { status: 'sent' };
 }
 
 function parseArgs(argv) {
@@ -274,7 +334,12 @@ function readLocalLogs(limit = 150) {
   return out;
 }
 
-const STATUS_RANK = { queued: 1, error: 2, timeout: 3, gone: 3, sent: 4 };
+const STATUS_RANK = { queued: 1, error: 2, cancelled: 3, timeout: 3, gone: 3, sent: 4 };
+function isHumanTarget(to, toName, inbox) {
+  if (inbox === HUMAN_INBOX || to === HUMAN_INBOX || toName === HUMAN_INBOX) return true;
+  const s = String(toName || to || '');
+  return s.endsWith('/' + HUMAN_INBOX);
+}
 function formatAddr(addr, machineNames) {
   const s = String(addr || '');
   const idx = s.indexOf('/');
@@ -316,10 +381,12 @@ function mergeBridgeLogs(sources, machineNames = {}, limit = 200) {
           waitedMs: Number(e.waitedMs) || 0,
           error: String(e.error || ''),
           lastState: String(e.lastState || ''),
+          isHuman: isHumanTarget(e.to, e.toName, e.inbox),
           machines: mName ? [mName] : [],
         });
       } else {
         if (mName && !prev.machines.includes(mName)) prev.machines.push(mName);
+        if (isHumanTarget(e.to, e.toName, e.inbox)) prev.isHuman = true;
         if (status === 'queued' && (!prev.queuedTs || (ts && ts < prev.queuedTs))) prev.queuedTs = ts;
         if (rank > prev.rank || (rank === prev.rank && ts > prev.ts)) {
           prev.status = status;
@@ -432,6 +499,11 @@ function createNodeHandlers(cliDefaults = {}) {
       }
       const limit = Math.max(1, Math.min(300, Number(data?.limit) || 100));
       return { entries: readLocalLogs(limit) };
+    },
+    cancel: async (data) => {
+      const id = String(data?.id || '').trim();
+      if (!MSG_ID_RE.test(id)) throw new Error('无效的消息编号');
+      return cancelDelivery(id);
     },
   };
 }
@@ -583,6 +655,11 @@ async function sendBridgeMessage({ to, kind = 'note', re = '', body = '', from =
     logLine({ ...message, from: sender, toName: to, status });
     return { status, id, to };
   }
+  if (to === HUMAN_INBOX) {
+    const id = nextSeq(sender);
+    const { status } = deliverHuman({ id, from: sender, kind, re: kind === 'reply' ? re : '', body: text });
+    return { status, id, to: HUMAN_INBOX };
+  }
   const mailboxes = readMailboxes(HOME);
   const all = await panes();
   const mailbox = resolveMailbox(mailboxes, all, to);
@@ -616,7 +693,8 @@ async function cmdSend(opt) {
     const mailboxes = readMailboxes(HOME);
     const mailboxSender = mailboxes.some(p => p.name === opt.from);
     const config = to.includes('/') ? network.readConfig() : null;
-    const all = !config || (process.env.TMUX_PANE && !mailboxSender) ? await panes() : [];
+    const needPanes = (!config && to !== HUMAN_INBOX) || (process.env.TMUX_PANE && !mailboxSender);
+    const all = needPanes ? await panes() : [];
     const me = whoAmI(all, opt, mailboxSender);
     const from = opt.from || me.pane || me.name;
     if (config) {
@@ -628,6 +706,12 @@ async function cmdSend(opt) {
         sync: !!opt.sync, now: !!opt.now });
       logLine({ ...message, from: me.name, toName: to, status });
       print(status, `${status === 'sent' ? '已送达' : '已排队'} #${id} → ${to}`);
+      return;
+    }
+    if (to === HUMAN_INBOX) {
+      id = nextSeq(me.name);
+      const { status } = deliverHuman({ id, from: me.name, kind, re, body });
+      print(status, `已送达 #${id} → human（控制台收件箱）`);
       return;
     }
     const mailbox = resolveMailbox(mailboxes, all, to);
@@ -705,8 +789,9 @@ async function receiveRemote({ sender, target, message, now, sync }, selfId) {
       || /[\x00-\x08\x0b-\x1f\x7f]/.test(body.replace(/\r\n/g, '\n'))) {
     throw new Error('无效的跨机消息');
   }
-  const all = await panes(true);
   const messageData = { id, from: sender + '/' + from, kind, re, body: body.replace(/\r\n/g, '\n') };
+  if (target === HUMAN_INBOX) return deliverHuman(messageData);
+  const all = await panes(true);
   const mailbox = resolveMailbox(readMailboxes(HOME), all, target);
   if (mailbox) return deliverMailbox(mailbox, messageData);
   const agents = all.filter(p => p.agent);
@@ -772,6 +857,13 @@ async function main() {
   if (cmd === 'list' || cmd === 'ls') return cmdList(opt);
   if (cmd === 'send') return cmdSend(opt);
   if (cmd === 'start' || cmd === 'stop') return cmdSession(opt);
+  if (cmd === 'cancel') {
+    const targetId = opt._[1];
+    if (!targetId) throw new Error('用法：agbridge cancel <消息编号>');
+    cancelDelivery(targetId);
+    console.log(`已取消排队 #${targetId}`);
+    return;
+  }
   if (cmd === 'log') return cmdLog(opt);
   console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 18).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   process.exitCode = cmd ? 1 : 0;
@@ -782,4 +874,5 @@ module.exports = {
   envelope, resolveTo, parseArgs, nameOf,
   createStateTracker, discoverMembers, receiveRemote, createNodeHandlers,
   readLocalLogs, mergeBridgeLogs, sendBridgeMessage,
+  cancelDelivery, isCancelled, deliverHuman,
 };

@@ -1397,14 +1397,96 @@ var cstateTimer = null, paneTimer = null, badgeTimer = null;
 function paneLabel(pn) {
   return pn.win !== undefined ? (pn.session + ':' + pn.win + '.' + pn.paneIdx) : (pn.session + ' (' + pn.id + ')');
 }
+var HUMAN_SEEN = null, HUMAN_UNREAD = 0;
+function loadHumanSeen() {
+  if (HUMAN_SEEN) return HUMAN_SEEN;
+  try {
+    var arr = JSON.parse(localStorage.getItem('chv-human-seen') || 'null');
+    HUMAN_SEEN = Array.isArray(arr) ? arr : null;
+  } catch (e) { HUMAN_SEEN = null; }
+  return HUMAN_SEEN;
+}
+function saveHumanSeen(arr) {
+  HUMAN_SEEN = arr.slice(-120);
+  try { localStorage.setItem('chv-human-seen', JSON.stringify(HUMAN_SEEN)); } catch (e) { /* */ }
+}
+function ccShowToast(msg) {
+  var box = $('#cctoasts');
+  if (!box) return;
+  while (box.children.length >= 4) box.firstElementChild.remove();
+  var el = document.createElement('div');
+  el.className = 'cctoast';
+  var from = msg.fromLabel || msg.from || 'agent';
+  var isAsk = msg.kind === 'ask';
+  el.innerHTML = '<div class="cctoast-hd"><b>💬 ' + esc(from) + '</b>' +
+    '<span class="cc-kind ' + esc(msg.kind || 'note') + '">' + esc(msg.kind || 'note') + '</span>' +
+    '<span>' + esc(fmtRelTime(msg.ts)) + '</span>' +
+    '<button class="cctoast-x" title="关闭">✕</button></div>' +
+    '<div class="cctoast-body">' + esc(msg.body || '') + '</div>' +
+    '<div class="cctoast-acts">' +
+    (from !== 'human' ? '<button class="primary cc-t-reply">回复</button>' : '') +
+    '<button class="cc-t-view">查看</button></div>';
+  var dismiss = function () { if (el.parentNode) el.remove(); };
+  el.querySelector('.cctoast-x').onclick = dismiss;
+  var rb = el.querySelector('.cc-t-reply');
+  if (rb) {
+    rb.onclick = async function () {
+      dismiss();
+      HUMAN_UNREAD = 0;
+      if (view.mode !== 'term') await openTermList();
+      ccPrefillSend(from, isAsk ? 'reply' : 'ask', isAsk ? msg.id : '');
+    };
+  }
+  el.querySelector('.cc-t-view').onclick = async function () {
+    dismiss();
+    HUMAN_UNREAD = 0;
+    if (view.mode !== 'term') await openTermList();
+    var wrap = $('.ccwrap');
+    if (wrap && window.matchMedia('(max-width:900px)').matches) {
+      CC.mtab = 'feed';
+      wrap.dataset.mtab = 'feed';
+      wrap.querySelectorAll('.cc-mtabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.mt === 'feed'); });
+    }
+    var card = document.querySelector('.cc-log[data-lid="' + String(msg.id || '').replace(/"/g, '\\"') + '"]');
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.add('flash');
+      setTimeout(function () { card.classList.remove('flash'); }, 1800);
+    }
+  };
+  box.appendChild(el);
+  setTimeout(dismiss, msg.kind === 'note' ? 15000 : 35000);
+}
+function ccProcessHumanInbox(inbox) {
+  if (!Array.isArray(inbox)) return;
+  var seen = loadHumanSeen();
+  if (!seen) {
+    // 首次打开页面：把已有历史记为已见，不刷屏旧消息
+    saveHumanSeen(inbox.map(function (m) { return m.id; }));
+    return;
+  }
+  var fresh = [];
+  for (var i = inbox.length - 1; i >= 0; i--) {
+    var m = inbox[i];
+    if (m && m.id && seen.indexOf(m.id) < 0) {
+      seen.push(m.id);
+      fresh.push(m);
+    }
+  }
+  if (!fresh.length) return;
+  saveHumanSeen(seen);
+  if (view.mode !== 'term') HUMAN_UNREAD += fresh.length;
+  fresh.slice(-3).forEach(ccShowToast);
+}
 function updateTermBadge(count) {
   var btn = $('#termBtn');
   if (!btn) return;
+  var total = (count || 0) + (view.mode === 'term' ? 0 : HUMAN_UNREAD);
   var b = btn.querySelector('.tbadge');
-  if (count > 0) {
+  if (total > 0) {
     if (!b) { b = document.createElement('span'); b.className = 'tbadge'; btn.appendChild(b); }
-    b.textContent = count > 99 ? '99+' : String(count);
-    btn.title = '总控台（' + count + ' 项待审批）';
+    b.textContent = total > 99 ? '99+' : String(total);
+    btn.title = '总控台（' + (count || 0) + ' 待审批' + (HUMAN_UNREAD ? ' · ' + HUMAN_UNREAD + ' 条新消息' : '') + '）';
   } else {
     if (b) b.remove();
     btn.title = '总控台 / tmux 控制台';
@@ -1418,11 +1500,12 @@ async function pollTermBadge() {
       var r = await fetch('api/console/overview');
       if (r.ok) {
         var ov = await r.json();
+        ccProcessHumanInbox(ov.humanInbox || []);
         updateTermBadge((ov.pendingApprovals || []).length);
       }
     } catch (e) { /* 静默重试 */ }
   }
-  badgeTimer = setTimeout(pollTermBadge, 15000);
+  badgeTimer = setTimeout(pollTermBadge, 10000);
 }
 // 窗格上后端认出的会话（sid）与当前打开的会话是否同一条
 function paneIsSession(pn, data) {
@@ -1618,7 +1701,7 @@ async function fetchSys() {
 // ---- 总控台（多终端审批 / 卡片树 / 全网通信流 / 房间与权限）----
 var CC = {
   mtab: 'overview', showRoom: false, showNew: false,
-  filter: '', onlyAsk: false,
+  filter: '', onlyAsk: false, onlyHuman: false,
   collapsed: {}, expandedLogs: {},
   ov: null, logs: [], logsMeta: {}, sys: null,
   policyDirty: false,
@@ -1821,6 +1904,7 @@ function ccCardTreeHTML(ov, sys) {
 function ccLogsHTML(entries, meta) {
   var list = (entries || []).filter(function (e) {
     if (CC.onlyAsk && e.kind !== 'ask') return false;
+    if (CC.onlyHuman && !e.isHuman) return false;
     if (CC.filter) {
       var f = CC.filter.toLowerCase();
       var hay = [e.from, e.fromLabel, e.toName, e.toLabel, e.toSession, e.id, e.re].join(' ').toLowerCase();
@@ -1833,25 +1917,29 @@ function ccLogsHTML(entries, meta) {
     note = '<div class="cc-note" style="padding:0 2px 6px">⚠ 当前中转为旧版本，仅展示本机通信记录；升级中转机后自动合并全网记录</div>';
   }
   if (!list.length) return note + '<div class="cc-empty">暂无匹配的 agent 通信记录</div>';
-  var statText = { sent: '已送达', queued: '排队中', timeout: '超时', gone: '窗格已关', error: '失败' };
+  var statText = { sent: '已送达', queued: '排队中', cancelled: '已取消', timeout: '超时', gone: '窗格已关', error: '失败' };
   return note + list.map(function (e) {
     var body = String(e.body || '');
     var long = body.length > 260 || body.split('\n').length > 4;
     var exp = !!CC.expandedLogs[e.id];
     var replyTo = e.fromLabel || e.from || '';
-    return '<div class="cc-log" data-lid="' + esc(e.id) + '">' +
+    var canReply = replyTo && replyTo !== 'human' && (e.kind === 'ask' || e.isHuman);
+    return '<div class="cc-log' + (e.isHuman ? ' to-human' : '') + '" data-lid="' + esc(e.id) + '">' +
       '<div class="cc-log-hd"><b>' + esc(e.fromLabel || e.from) + '</b><span>→</span><b>' +
       esc(e.toLabel || e.toName) + '</b>' +
+      (e.isHuman ? '<span class="badge">发给我</span>' : '') +
       '<span class="cc-kind ' + esc(e.kind) + '">' + esc(e.kind) + '</span>' +
       '<span class="mono">#' + esc(e.id) + '</span>' +
       (e.re ? '<button class="cc-re" data-jump="' + esc(e.re) + '">↩ #' + esc(e.re) + '</button>' : '') +
       '<span class="cc-lstat ' + esc(e.status) + '">' + esc(statText[e.status] || e.status) + '</span>' +
+      (e.status === 'queued' ? '<button class="cc-cancel-btn" data-cid="' + esc(e.id) + '" data-to="' + esc(e.toName || e.toLabel || '') + '">取消排队</button>' : '') +
       '<span style="margin-left:auto" title="' + esc(e.ts || '') + '">' + esc(fmtRelTime(e.ts)) + '</span></div>' +
       '<div class="cc-log-body' + (long && !exp ? ' clamped' : '') + '">' + esc(body) + '</div>' +
       '<div class="cc-log-ft">' +
       (long ? '<button class="cc-lexp" data-lid="' + esc(e.id) + '">' + (exp ? '收起' : '展开全部') + '</button>' : '') +
-      (e.kind === 'ask' && replyTo && replyTo !== 'human'
-        ? '<button class="cc-lreply" data-to="' + esc(replyTo) + '" data-re="' + esc(e.id) + '">回复 #' + esc(e.id) + '</button>' : '') +
+      (canReply ? '<button class="cc-lreply" data-to="' + esc(replyTo) + '" data-kind="' +
+        (e.kind === 'ask' ? 'reply' : 'ask') + '" data-re="' + esc(e.kind === 'ask' ? e.id : '') + '">' +
+        (e.kind === 'ask' ? '回复 #' + esc(e.id) : '继续追问') + '</button>' : '') +
       (e.error ? '<span style="color:var(--danger)">' + esc(e.error) + '</span>' : '') +
       '</div></div>';
   }).join('');
@@ -2050,7 +2138,23 @@ function ccBindDynamicEvents() {
     };
   });
   conv.querySelectorAll('.cc-lreply').forEach(function (b) {
-    b.onclick = function () { ccPrefillSend(b.dataset.to, 'reply', b.dataset.re); };
+    b.onclick = function () { ccPrefillSend(b.dataset.to, b.dataset.kind || 'reply', b.dataset.re || ''); };
+  });
+  conv.querySelectorAll('.cc-cancel-btn').forEach(function (b) {
+    b.onclick = async function () {
+      if (!confirm('确认取消排队消息 #' + b.dataset.cid + '？')) return;
+      b.disabled = true; b.textContent = '取消中…';
+      try {
+        var r = await fetch('api/console/cancel', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: b.dataset.cid, toName: b.dataset.to || '' })
+        });
+        var j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { alert('取消失败：' + (j.error || r.status)); return; }
+        if (j.remoteNote) alert(j.remoteNote);
+        refreshConsoleData(false);
+      } finally { b.disabled = false; }
+    };
   });
 }
 function ccPrefillSend(to, kind, re) {
@@ -2235,6 +2339,7 @@ async function refreshConsoleData(includeSys) {
       CC.ov = res[0];
       TMUX.enabled = true;
       TMUX.panes = res[0].local.panes || [];
+      ccProcessHumanInbox(res[0].humanInbox || []);
     }
     if (res[1]) {
       CC.logs = res[1].entries || [];
@@ -2273,7 +2378,9 @@ async function openTermList() {
     return;
   }
   CC.ov = ov; CC.logs = lg.entries || []; CC.logsMeta = lg; CC.sys = sys;
+  HUMAN_UNREAD = 0;
   TMUX = { enabled: true, panes: ov.local.panes || [], loaded: true };
+  ccProcessHumanInbox(ov.humanInbox || []);
   updateTermBadge((ov.pendingApprovals || []).length);
 
   var h = '<div class="ccwrap" data-mtab="' + esc(CC.mtab) + '">' +
@@ -2295,15 +2402,16 @@ async function openTermList() {
     '<div class="cc-tree"><div class="cc-col-hd"><span>全部终端（卡片树）</span></div><div id="ccTree">' +
     ccCardTreeHTML(ov, sys) + '</div></div>' +
     '<div class="cc-feed"><div class="cc-feed-bar"><b style="color:var(--ink)">agent 通信流</b>' +
-    '<input id="ccLogFilter" value="' + esc(CC.filter) + '" placeholder="筛选机器 / agent…" style="flex:1;min-width:110px;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:4px 8px;font-size:12px">' +
-    '<label class="chk"><input type="checkbox" id="ccOnlyAsk"' + (CC.onlyAsk ? ' checked' : '') + '>只看 ask</label></div>' +
+    '<input id="ccLogFilter" value="' + esc(CC.filter) + '" placeholder="筛选机器 / agent…" style="flex:1;min-width:100px;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:4px 8px;font-size:12px">' +
+    '<label class="chk"><input type="checkbox" id="ccOnlyHuman"' + (CC.onlyHuman ? ' checked' : '') + '>发给我</label>' +
+    '<label class="chk"><input type="checkbox" id="ccOnlyAsk"' + (CC.onlyAsk ? ' checked' : '') + '>仅 ask</label></div>' +
     '<div class="cc-logs" id="ccLogs"></div>' +
     '<div class="cc-send"><div class="cc-send-row">' +
     '<select id="ccSendTo" style="flex:1.4;min-width:140px"></select>' +
     '<input id="ccSendToCustom" placeholder="如 lab/codex" style="display:none;flex:1;min-width:110px">' +
     '<select id="ccSendKind" style="width:82px"><option value="ask">ask</option><option value="note">note</option><option value="reply">reply</option></select>' +
     '<input id="ccSendRe" placeholder="回复编号" style="display:none;width:112px">' +
-    '</div><textarea id="ccSendBody" placeholder="以 human 身份给选定 agent 发一条 agbridge 消息（Ctrl+Enter 发送）…"></textarea>' +
+    '</div><textarea id="ccSendBody" placeholder="以 human 身份给选定 agent 发消息（对方回复将直达本总控台并弹窗提醒，Ctrl+Enter 发送）…"></textarea>' +
     '<div class="cc-send-row" style="justify-content:space-between"><span id="ccSendMsg" class="cc-note" style="margin:0"></span>' +
     '<button id="ccSendBtn" class="primary" style="border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;padding:6px 14px;font-size:12px;font-weight:600;cursor:pointer">发送消息</button></div>' +
     '</div></div></div></div>';
@@ -2355,6 +2463,7 @@ async function openTermList() {
     } finally { b.disabled = false; b.textContent = '＋ 启动'; }
   };
   $('#ccLogFilter').oninput = function () { CC.filter = this.value.trim(); ccRenderLogs(); };
+  $('#ccOnlyHuman').onchange = function () { CC.onlyHuman = !!this.checked; ccRenderLogs(); };
   $('#ccOnlyAsk').onchange = function () { CC.onlyAsk = !!this.checked; ccRenderLogs(); };
   $('#ccSendTo').onchange = function () {
     $('#ccSendToCustom').style.display = this.value === '__custom__' ? '' : 'none';

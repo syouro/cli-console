@@ -237,4 +237,5 @@ node --test        # test/ 下的 node:test 用例（纯函数 + parseSession + 
   - 终端页升级为**总控台**：聚合本机 + 同房间全部远端机器的 `menu` 待审批队列（侧栏 `#termBtn` 带角标数）、按机器分组的终端卡片树（`stateSince`/`prevState` 追踪运行/等待/停下时长，本机冷启动用绑定会话 `mtime` 兜底，`busy→idle` 标「刚停下」）、合并全网 `agbridge` 通信流（`/api/console/logs` 按 `#id` 去重）与桌面双栏 / 手机三切页布局。
   - **跨机权限热加载**：每台机器在 UI「房间与权限」勾选写入 `~/.agent-bridge/policy.json`（`chmod 600`：`approve`/`control`/`manage`/`logs`），`agbridge up` 按 mtime 热加载并随心跳广播 `caps`；显式写入的布尔项优先于 CLI 启动参数（如 `--allow-manage`）。跨机 `approve` 限制仅对前台 agent 的当前 `menu` 生效并核对 `expectedQuestion` 防误点。
   - **UI 房间管理**：`/api/console/room` 支持在网页「创建房间」（内嵌 `makeRelay` 生成 `地址:端口#加入码`）、「加入房间」（粘贴房间码并启动内嵌 `runNode`，持久化 `~/.agent-bridge/ui-room.json`）、「上线连接」与「退出房间」；若本机已有外部 `agbridge up` 在线则不冲突。
+  - **取消排队与 `human` 收件箱**：`POST /api/console/cancel` 与 `agbridge cancel <id>` 写入 `~/.agent-bridge/cancelled.json` 并转发远端 `cancel` RPC，`deliver()` 轮询与粘贴前检查取消标记并记 `cancelled`（不覆盖已 `sent`）。内置 `human` 虚拟收件箱（本机 `human` 与跨机 `<机器>/human` 均直接签收记入 `log.jsonl`），网页任意页面右下角自动弹出新消息提醒卡片（支持一键回复/跳转）。
   - 所有 `/api/console/*` 路由均仅限管理员且受 `TMUX_UI` 开关控制。

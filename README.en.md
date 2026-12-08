@@ -75,7 +75,8 @@ Enable with `"tmux": true` in `config.json` or `TMUX_UI=1`. Admin users can inte
 - **▣ Control Center (Approvals + Card Tree + Bridge Feed)** —
   - **Pending approvals banner**: Aggregates permission prompts and choice menus (`menu`) across local and remote room machines into one top queue with clickable option buttons; shows a badge counter on the sidebar terminal button.
   - **Machine card tree & state tracking**: Collapsible per-machine cards showing live `busy / menu / idle` status and elapsed duration (cold-start local panes fall back to bound session file `mtime`; newly stopped `busy → idle` panes highlight with a dismissible badge), quick jumps to raw terminal, bound conversation history, or messaging.
-  - **Unified bridge feed**: Merges local and authorized remote `agbridge` logs deduplicated by `#id`, with filtering, `re=` jump links, status badges, and an inline composer to message or reply as `human`.
+  - **Unified bridge feed**: Merges local and authorized remote `agbridge` logs deduplicated by `#id`, with filtering, `re=` jump links, status badges, one-click **Cancel queued** (local & remote, or CLI `agbridge cancel <id>`), and an inline composer to message or reply as `human`.
+  - **Human Control Center inbox (`human`) & toast alerts**: Built-in `human` virtual endpoint accepts local (`agbridge send human ...`) and cross-machine (`agbridge send <host>/human ...`) replies or proactive updates. Incoming messages pop up as bottom-right toast cards from any page with one-click Reply / View actions.
   - **Desktop & mobile responsive**: Side-by-side split view on desktop; single-column swipeable `Overview / Feed / Room & Permissions` tabs on mobile.
   - **Session creation & resource bar**: Launch/stop sessions locally or on authorized remote machines; monitors local memory, load, disk, and estimated remaining agent capacity.
 

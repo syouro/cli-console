@@ -323,7 +323,8 @@ function makeRelay(group) {
         }));
       }
       if (method === 'send' || method === 'start' || method === 'stop'
-          || method === 'approve' || method === 'capture' || method === 'input' || method === 'logs') {
+          || method === 'approve' || method === 'capture' || method === 'input'
+          || method === 'logs' || method === 'cancel') {
         const source = nodes.get(machineId(data.key));
         if (!source) throw new Error('请先在发送机运行 agbridge up');
         let dest = nodes.get(data.host);
@@ -357,6 +358,9 @@ function makeRelay(group) {
           }
           if (method === 'logs') {
             return await dest.request('logs', { limit: data.limit });
+          }
+          if (method === 'cancel') {
+            return await dest.request('cancel', { id: data.id });
           }
         } finally { pending--; }
       }
@@ -407,6 +411,7 @@ async function runNode(config, discover, receive, manage, handlers = {}) {
         if (method === 'capture' && handlers.capture) return handlers.capture(data);
         if (method === 'input' && handlers.input) return handlers.input(data);
         if (method === 'logs' && handlers.logs) return handlers.logs(data);
+        if (method === 'cancel' && handlers.cancel) return handlers.cancel(data);
         throw new Error('不支持的请求');
       });
       await request('register', { name: config.name, key: config.key });

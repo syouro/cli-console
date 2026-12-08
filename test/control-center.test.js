@@ -244,3 +244,47 @@ test('跨机中转支持心跳菜单/权限广播、RPC 转发、热更新权限
   ac.abort();
   await Promise.allSettled([runA, runB]);
 });
+
+test('取消排队（本地标记 + 合并状态优先级）与 human 控制台收件箱', async () => {
+  // 1. 取消排队标记与状态合并（cancelled 覆盖 queued，但不会覆盖已 sent）
+  assert.equal(bridge.isCancelled('net-999'), false);
+  const res = bridge.cancelDelivery('net-999', { from: 'human', toName: 'codex', kind: 'ask' });
+  assert.equal(res.status, 'cancelled');
+  assert.equal(bridge.isCancelled('net-999'), true);
+
+  const merged = bridge.mergeBridgeLogs([{
+    machineId: 'local', machineName: 'desk',
+    entries: [
+      { id: 'q-1', ts: '2026-12-07T10:00:00Z', from: 'human', toName: 'codex', kind: 'ask', body: 'wait', status: 'queued' },
+      { id: 'q-1', ts: '2026-12-07T10:00:02Z', status: 'cancelled' },
+      { id: 's-1', ts: '2026-12-07T10:01:00Z', from: 'human', toName: 'codex', kind: 'ask', body: 'fast', status: 'sent' },
+      { id: 's-1', ts: '2026-12-07T10:01:01Z', status: 'cancelled' },
+    ],
+  }]);
+  assert.equal(merged.find(e => e.id === 'q-1').status, 'cancelled');
+  assert.equal(merged.find(e => e.id === 's-1').status, 'sent');
+
+  // 2. human 收件箱（本机 sendBridgeMessage + 跨机 receiveRemote）
+  const rLocal = await bridge.sendBridgeMessage({ to: 'human', kind: 'ask', body: '需要你确认一下', from: 'codex' });
+  assert.equal(rLocal.status, 'sent');
+  assert.equal(rLocal.to, 'human');
+
+  const senderId = 'c'.repeat(24);
+  const rRemote = await bridge.receiveRemote({
+    sender: senderId,
+    target: 'human',
+    message: { id: 'net-4242', from: 'claude', kind: 'reply', re: 'net-100', body: '已完成测试' },
+  }, 'd'.repeat(24));
+  assert.equal(rRemote.status, 'sent');
+
+  const logs = bridge.mergeBridgeLogs([{
+    machineId: 'local', machineName: 'desk', entries: bridge.readLocalLogs(50),
+  }], { [senderId]: 'lab' });
+  const localMsg = logs.find(e => e.id === rLocal.id);
+  const remoteMsg = logs.find(e => e.id === 'net-4242');
+  assert.equal(localMsg.isHuman, true);
+  assert.equal(localMsg.body, '需要你确认一下');
+  assert.equal(remoteMsg.isHuman, true);
+  assert.equal(remoteMsg.fromLabel, 'lab/claude');
+  assert.equal(remoteMsg.re, 'net-100');
+});

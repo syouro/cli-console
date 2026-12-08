@@ -1960,6 +1960,17 @@ async function buildConsoleOverview() {
   }
   pendingApprovals.sort((a, b) => (a.stateSince || 0) - (b.stateSince || 0));
 
+  // 最近发给本机 human 收件箱的消息（供网页任意页面右下角弹窗提醒 + 角标计数）
+  const bridge = getBridge();
+  const machineNames = { [localId]: localName };
+  for (const n of room.nodes) machineNames[n.id] = n.name;
+  const localMerged = bridge.mergeBridgeLogs(
+    [{ machineId: localId, machineName: localName, entries: bridge.readLocalLogs(80) }],
+    machineNames,
+    80,
+  );
+  const humanInbox = localMerged.filter((e) => e.isHuman).slice(0, 15);
+
   return {
     enabled: true,
     ts: Date.now(),
@@ -1969,6 +1980,7 @@ async function buildConsoleOverview() {
     },
     room,
     pendingApprovals,
+    humanInbox,
   };
 }
 
@@ -2566,6 +2578,30 @@ const server = http.createServer(async (req, res) => {
           now: !!body.now,
         });
         sendJSON(res, { ok: true, ...r });
+      } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+      return;
+    }
+    if (p === '/api/console/cancel' && req.method === 'POST') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      let body = {};
+      try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+      const id = String(body.id || '').trim();
+      let host = String(body.host || '').trim();
+      const toName = String(body.toName || '').trim();
+      if (!host && toName.includes('/')) host = toName.split('/')[0];
+      try {
+        const resLocal = getBridge().cancelDelivery(id, { toName });
+        let remoteNote = '';
+        const cfg = bridgeNet.readConfig();
+        const localId = cfg ? bridgeNet.machineId(cfg.key) : '';
+        if (cfg && host && host !== localId && host !== cfg.name) {
+          try {
+            await bridgeNet.call(cfg, 'cancel', { key: cfg.key, host, id });
+          } catch (e) {
+            remoteNote = '本机已标为取消，远端节点未响应：' + String(e.message || e);
+          }
+        }
+        sendJSON(res, { ok: true, ...resLocal, ...(remoteNote ? { remoteNote } : {}) });
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
       return;
     }
@@ -3552,6 +3588,7 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
   border-radius:7px;padding:4px 8px;font-size:12px;max-width:180px}
 .cc-logs{max-height:560px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
 .cc-log{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);font-size:12px}
+.cc-log.to-human{border-color:var(--accent-ring);background:var(--accent-soft)}
 .cc-log.flash{box-shadow:0 0 0 2px var(--accent)}
 .cc-log-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;font-size:11.5px;color:var(--muted)}
 .cc-log-hd b{color:var(--ink);font-weight:620}
@@ -3561,7 +3598,30 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
 .cc-kind.note{background:var(--field);color:var(--muted)}
 .cc-lstat{font-size:10.5px;padding:1px 6px;border-radius:999px;background:var(--field);color:var(--muted)}
 .cc-lstat.queued{background:var(--warn-soft);color:var(--warn)}
+.cc-lstat.cancelled{background:var(--field);color:var(--muted);text-decoration:line-through}
 .cc-lstat.error,.cc-lstat.timeout,.cc-lstat.gone{background:var(--danger-soft);color:var(--danger)}
+.cc-cancel-btn{border:1px solid var(--line);background:var(--panel);color:var(--danger);border-radius:6px;
+  padding:1px 7px;font-size:11px;cursor:pointer;transition:border-color .12s,background .12s}
+.cc-cancel-btn:hover:not(:disabled){border-color:var(--danger);background:var(--danger-soft)}
+/* 右下角发给我的消息弹出提醒 */
+#cctoasts{position:fixed;right:18px;bottom:18px;z-index:50;display:flex;flex-direction:column;gap:8px;
+  width:min(360px,calc(100vw - 24px));pointer-events:none}
+.cctoast{pointer-events:auto;background:var(--panel);border:1px solid var(--accent-ring);
+  border-left:4px solid var(--accent);border-radius:12px;padding:10px 12px;
+  box-shadow:var(--shadow-md);animation:toastIn .22s ease;font-size:12.5px}
+@keyframes toastIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+.cctoast-hd{display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:11.5px;color:var(--muted)}
+.cctoast-hd b{color:var(--ink);font-size:12.5px}
+.cctoast-x{margin-left:auto;border:0;background:transparent;color:var(--muted);cursor:pointer;
+  font-size:14px;line-height:1;padding:2px 5px;border-radius:6px}
+.cctoast-x:hover{background:var(--field);color:var(--ink)}
+.cctoast-body{color:var(--ink);line-height:1.45;white-space:pre-wrap;word-break:break-word;
+  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.cctoast-acts{display:flex;gap:6px;margin-top:8px}
+.cctoast-acts button{border:1px solid var(--line);background:var(--panel-subtle);color:var(--ink);
+  border-radius:7px;padding:4px 10px;font-size:11.5px;font-weight:520;cursor:pointer}
+.cctoast-acts button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.cctoast-acts button:hover{border-color:var(--accent)}
 .cc-re{border:0;background:transparent;color:var(--accent);font:inherit;cursor:pointer;padding:0;text-decoration:underline}
 .cc-log-body{white-space:pre-wrap;word-break:break-word;line-height:1.5;color:var(--ink);font-size:12.5px}
 .cc-log-body.clamped{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
@@ -3700,5 +3760,6 @@ mark.cur{outline:2px solid var(--accent);border-radius:3px}
     <div class="pvbody" id="pvbody"></div>
   </div>
 </main>
+<div id="cctoasts" aria-live="polite"></div>
 
 <script src="app.js?v=__APPVER__"></script></body></html>`;
