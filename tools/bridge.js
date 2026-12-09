@@ -319,12 +319,45 @@ async function discoverMembers(foregroundOnly = false, options = {}) {
   return { agents, mailboxes, caps, version: network.PROTOCOL_VERSION };
 }
 
-function readLocalLogs(limit = 150) {
+function readLogTail(file, maxBytes) {
+  const st = fs.statSync(file);
+  if (st.size <= maxBytes) return fs.readFileSync(file, 'utf8');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const start = Math.max(0, st.size - maxBytes);
+    const buf = Buffer.allocUnsafe(st.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const text = buf.toString('utf8');
+    // 跳过首条可能从字节中间截断的残行
+    const nl = text.indexOf('\n');
+    return nl >= 0 ? text.slice(nl + 1) : '';
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readLocalLogs(limit = 150, opts = {}) {
   const max = Math.max(1, Math.min(500, Number(limit) || 150));
+  const since = typeof opts?.since === 'string' ? opts.since.trim() : '';
   let raw = '';
-  try { raw = fs.readFileSync(LOG, 'utf8'); } catch { return []; }
+  try {
+    // 常规文件全读；超过 2MB 时按尾部窗口读取避免阻塞事件循环
+    raw = readLogTail(LOG, 2 * 1024 * 1024);
+  } catch { return []; }
   const lines = raw.trim().split('\n').filter(Boolean);
   const out = [];
+  if (since) {
+    for (let i = lines.length - 1; i >= 0 && out.length < max; i--) {
+      try {
+        const o = JSON.parse(lines[i]);
+        if (!o || typeof o !== 'object') continue;
+        if (typeof o.ts === 'string' && o.ts && o.ts < since) break;
+        out.push(o);
+      } catch { /* 忽略损坏行 */ }
+    }
+    out.reverse();
+    return out;
+  }
   for (let i = Math.max(0, lines.length - max); i < lines.length; i++) {
     try {
       const o = JSON.parse(lines[i]);
@@ -498,7 +531,8 @@ function createNodeHandlers(cliDefaults = {}) {
         throw new Error('目标机未共享通信记录');
       }
       const limit = Math.max(1, Math.min(300, Number(data?.limit) || 100));
-      return { entries: readLocalLogs(limit) };
+      const since = typeof data?.since === 'string' ? data.since.slice(0, 40) : '';
+      return { entries: readLocalLogs(limit, { since }), incremental: !!since };
     },
     cancel: async (data) => {
       const id = String(data?.id || '').trim();

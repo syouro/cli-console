@@ -1496,6 +1496,10 @@ async function pollTermBadge() {
       var r = await fetch('api/console/overview');
       if (r.ok) {
         var ov = await r.json();
+        if (ov && ov.enabled) {
+          CC.ov = ov;
+          TMUX.panes = (ov.local && ov.local.panes) || [];
+        }
         ccProcessHumanInbox(ov.humanInbox || []);
         updateTermBadge((ov.pendingApprovals || []).length);
       }
@@ -1657,7 +1661,12 @@ async function bindComposer(data) {
 }
 
 // ---- 终端视图（窗格列表 / 单窗格裸终端）----
-function stopPane() { clearTimeout(paneTimer); paneTimer = null; }
+function stopPane() {
+  clearTimeout(paneTimer); paneTimer = null;
+  if (typeof CC !== 'undefined' && CC.logsFollowTimer) {
+    clearTimeout(CC.logsFollowTimer); CC.logsFollowTimer = null;
+  }
+}
 // 服务器状态条：内存/负载 + 「还能再开几个 agent」（数据来自 /api/tmux/sys）
 function fmtMem(b) {
   if (!isFinite(b)) return '?';
@@ -1700,7 +1709,9 @@ var CC = {
   filter: '', onlyAsk: false, onlyHuman: false,
   collapsed: {}, expandedLogs: {},
   ov: null, logs: [], logsMeta: {}, sys: null,
+  logsLoaded: false, logsLoading: false, openSeq: 0, logsFollowTimer: null, logsFollowLeft: 0,
   policyDirty: false, roomSig: '', polMsg: null, roomMsg: null,
+  upd: null, updMsg: null,
 };
 function ccRoomSig(ov) {
   var pol = (ov && ov.local && ov.local.policy) || null;
@@ -1728,6 +1739,7 @@ function ccSetMobileTab(tab) {
       b.classList.toggle('on', b.dataset.mt === tab);
     });
   }
+  if (tab === 'room') ccLoadUpdateInfo(false);
   ccSyncFeedLayout();
 }
 function ccAckMap() {
@@ -1938,9 +1950,15 @@ function ccLogsHTML(entries, meta) {
   });
   var note = '';
   if (meta && meta.oldRelay) {
-    note = '<div class="cc-note" style="padding:0 2px 6px">⚠ 当前中转为旧版本，仅展示本机通信记录；升级中转机后自动合并全网记录</div>';
+    note += '<div class="cc-note" style="padding:0 2px 6px">⚠ 当前中转为旧版本，仅展示本机通信记录；升级中转机后自动合并全网记录</div>';
   }
-  if (!list.length) return note + '<div class="cc-empty">暂无匹配的 agent 通信记录</div>';
+  if (meta && meta.refreshing) {
+    note += '<div class="cc-note" style="padding:0 2px 6px">正在后台同步远端通信记录…</div>';
+  }
+  if (!list.length) {
+    if (!CC.logsLoaded && CC.logsLoading) return note + '<div class="cc-empty">通信记录加载中…</div>';
+    return note + '<div class="cc-empty">暂无匹配的 agent 通信记录</div>';
+  }
   var statText = { sent: '已送达', queued: '排队中', cancelled: '已取消', timeout: '超时', gone: '窗格已关', error: '失败' };
   return note + list.map(function (e) {
     var body = String(e.body || '');
@@ -1989,6 +2007,43 @@ function ccTargetOptions(ov) {
   });
   return opts;
 }
+function ccUpdateBoxHTML() {
+  var u = CC.upd;
+  var cfg = (u && u.config) || { enabled: false, intervalSec: 300, remote: 'origin', branch: 'main' };
+  var st = (u && u.status) || null;
+  var verText = st
+    ? ('当前 <span class="mono">' + esc(st.tag || st.shortHead || '?') + '</span>' +
+      (st.behind > 0 ? ' · <b style="color:var(--warn)">落后 ' + st.behind + ' 个提交</b>' : ' · 已同步') +
+      (st.dirty ? ' · <span style="color:var(--danger)">工作区有未提交改动</span>' : ''))
+    : '点击「检查更新」查看当前版本';
+  return '<div class="cc-subbox" id="ccUpdBox" style="margin-top:12px"><b>自动升级与重启钩子</b>' +
+    '<div class="cc-note" style="margin-top:0" id="ccUpdVer">' + verText + '</div>' +
+    '<label class="cc-chk" style="margin-top:4px"><input type="checkbox" id="ccUpdAuto"' + (cfg.enabled ? ' checked' : '') + '>' +
+    '<span>启用自动检测升级并重启<small>定时 git fetch 检查 ' + esc((cfg.remote || 'origin') + '/' + (cfg.branch || 'main')) +
+    '，有新提交且工作区干净时自动 ff-only 拉取、语法校验并重启服务</small></span></label>' +
+    '<div class="cc-row"><select id="ccUpdInterval" style="border:1px solid var(--line);background:var(--field);color:var(--ink);border-radius:7px;padding:5px 8px;font-size:12px">' +
+    [[60, '每 1 分钟'], [300, '每 5 分钟'], [900, '每 15 分钟'], [3600, '每 1 小时']].map(function (it) {
+      return '<option value="' + it[0] + '"' + (Number(cfg.intervalSec || 300) === it[0] ? ' selected' : '') + '>' + it[1] + '</option>';
+    }).join('') + '</select>' +
+    '<button id="ccUpdCheck">检查更新</button>' +
+    '<button id="ccUpdApply" class="primary">立即升级并重启</button></div>' +
+    '<div id="ccUpdMsg" class="cc-note' + (CC.updMsg && CC.updMsg.cls ? ' ' + CC.updMsg.cls : '') +
+    '" style="margin:0">' + esc(CC.updMsg ? CC.updMsg.text : '') + '</div></div>';
+}
+async function ccLoadUpdateInfo(doFetch) {
+  try {
+    var r = await fetch('api/console/update' + (doFetch ? '?fetch=1' : ''));
+    if (!r.ok) return;
+    var j = await r.json();
+    if (!j || !j.ok) return;
+    CC.upd = j;
+    var box = $('#ccUpdBox');
+    if (box) {
+      box.outerHTML = ccUpdateBoxHTML();
+      ccBindUpdateEvents();
+    }
+  } catch (e) { /* 忽略 */ }
+}
 function ccRoomPanelHTML(ov) {
   var pol = (ov && ov.local && ov.local.policy) || { approve: false, control: false, manage: false, logs: true };
   var room = (ov && ov.room) || { joined: false, suggestedHost: '127.0.0.1', relayPort: 7432, name: '' };
@@ -2003,7 +2058,8 @@ function ccRoomPanelHTML(ov) {
     '<span>共享本机通信记录<small>允许房间总控台汇总本机的 agbridge 消息流</small></span></label>' +
     '</div><div class="cc-row"><button id="ccSavePol" class="primary">保存并生效</button>' +
     '<span id="ccPolMsg" class="cc-note' + (CC.polMsg && CC.polMsg.cls ? ' ' + CC.polMsg.cls : '') +
-    '" style="margin:0">' + esc(CC.polMsg ? CC.polMsg.text : '修改后自动热加载（≤5 秒同步至房间）') + '</span></div></div>';
+    '" style="margin:0">' + esc(CC.polMsg ? CC.polMsg.text : '修改后自动热加载（≤5 秒同步至房间）') + '</span></div>' +
+    ccUpdateBoxHTML() + '</div>';
 
   var right = '<div><h4>跨机房间（agbridge TLS 群组）</h4>';
   if (room.joined) {
@@ -2310,6 +2366,80 @@ function ccBindRoomEvents() {
       roomAction({ action: 'leave' }, leaveBtn, '已退出房间');
     };
   }
+  ccBindUpdateEvents();
+}
+function ccBindUpdateEvents() {
+  var setUpdMsg = function (cls, text) {
+    CC.updMsg = text ? { cls: cls, text: text } : null;
+    var el = $('#ccUpdMsg');
+    if (el) { el.className = 'cc-note' + (cls ? ' ' + cls : ''); el.textContent = text; }
+  };
+  var saveCfg = async function () {
+    var chk = $('#ccUpdAuto'), sel = $('#ccUpdInterval');
+    if (!chk || !sel) return;
+    setUpdMsg('', '保存中…');
+    try {
+      var r = await fetch('api/console/update', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'config', enabled: !!chk.checked, intervalSec: Number(sel.value || 300) })
+      });
+      var j = await r.json().catch(function () { return {}; });
+      if (!j.ok) { setUpdMsg('err', '保存失败：' + (j.error || r.status)); return; }
+      if (CC.upd) CC.upd.config = j.config;
+      setUpdMsg('ok', j.config && j.config.enabled
+        ? '✓ 已开启自动升级钩子（每 ' + j.config.intervalSec + ' 秒检查一次）'
+        : '已关闭自动升级钩子');
+    } catch (e) { setUpdMsg('err', '保存失败：' + e); }
+  };
+  var chk = $('#ccUpdAuto'), sel = $('#ccUpdInterval');
+  if (chk) chk.onchange = saveCfg;
+  if (sel) sel.onchange = saveCfg;
+  var chkBtn = $('#ccUpdCheck');
+  if (chkBtn) {
+    chkBtn.onclick = async function () {
+      chkBtn.disabled = true;
+      setUpdMsg('', '正在连接远端仓库检查更新…');
+      try {
+        var r = await fetch('api/console/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'check' })
+        });
+        var j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { setUpdMsg('err', '检查失败：' + (j.error || r.status)); return; }
+        CC.upd = j;
+        var st = j.status || {};
+        if (st.behind > 0) setUpdMsg('ok', '发现 ' + st.behind + ' 个新提交（' + (st.shortRemote || '') + '：' + (st.remoteSubject || '') + '）');
+        else setUpdMsg('ok', '✓ 当前已是最新版本（' + (st.tag || st.shortHead || '') + '）');
+        var box = $('#ccUpdBox');
+        if (box) { box.outerHTML = ccUpdateBoxHTML(); ccBindUpdateEvents(); }
+      } catch (e) { setUpdMsg('err', '检查失败：' + e); }
+      finally { if (chkBtn.isConnected) chkBtn.disabled = false; }
+    };
+  }
+  var appBtn = $('#ccUpdApply');
+  if (appBtn) {
+    appBtn.onclick = async function () {
+      if (!confirm('确认从远端拉取最新代码并重启本机 cli-console / agbridge 服务？')) return;
+      appBtn.disabled = true;
+      setUpdMsg('', '正在拉取并校验…');
+      try {
+        var r = await fetch('api/console/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'apply' })
+        });
+        var j = await r.json().catch(function () { return {}; });
+        if (!j.ok) { setUpdMsg('err', '升级失败：' + (j.error || (j.result && j.result.error) || r.status)); return; }
+        var res = j.result || {};
+        if (!res.updated) {
+          setUpdMsg('ok', '✓ ' + (res.message || '已是最新版本，无需重启'));
+        } else {
+          setUpdMsg('ok', '✓ 已升级至 ' + (res.shortHead || '') + '，正在重启服务，几秒后自动刷新…');
+          setTimeout(function () { location.reload(); }, 3500);
+        }
+      } catch (e) { setUpdMsg('err', '升级失败：' + e); }
+      finally { if (appBtn.isConnected) appBtn.disabled = false; }
+    };
+  }
 }
 function ccSyncLogTopBtn() {
   var el = $('#ccLogs'), btn = $('#ccLogTop');
@@ -2352,7 +2482,7 @@ function ccSyncTargetSelect() {
     if (curH && remoteManage.some(function (n) { return n.id === curH; })) nh.value = curH;
   }
 }
-function ccRenderDynamic() {
+function ccRenderOverviewParts() {
   if (view.mode !== 'term' || !CC.ov) return;
   var rp = $('#ccRoomPill');
   if (rp) rp.innerHTML = ccRoomPillHTML(CC.ov.room);
@@ -2367,7 +2497,6 @@ function ccRenderDynamic() {
   }
   updateTermBadge((CC.ov.pendingApprovals || []).length);
   ccSyncTargetSelect();
-  ccRenderLogs();
   ccBindDynamicEvents();
   var roomPanel = $('#ccRoomPanel');
   var sig = ccRoomSig(CC.ov);
@@ -2377,67 +2506,121 @@ function ccRenderDynamic() {
     ccBindRoomEvents();
   }
 }
-async function refreshConsoleData(includeSys) {
-  if (view.mode !== 'term') return;
+function ccRenderDynamic() {
+  ccRenderOverviewParts();
+  ccRenderLogs();
+}
+function ccRenderSysBar() {
+  if (view.mode !== 'term' || !CC.sys || !CC.sys.mem) return;
+  var sb = $('#sysbar');
+  if (sb) sb.outerHTML = sysBarHTML(CC.sys);
+  if (CC.ov) {
+    var tree = $('#ccTree');
+    if (tree) {
+      tree.innerHTML = ccCardTreeHTML(CC.ov, CC.sys);
+      ccBindDynamicEvents();
+    }
+  }
+}
+async function ccLoadOverview(seq) {
   try {
-    var reqs = [
-      fetch('api/console/overview').then(function (r) { return r.ok ? r.json() : null; }),
-      fetch('api/console/logs?limit=150').then(function (r) { return r.ok ? r.json() : null; }),
-    ];
-    if (includeSys) reqs.push(fetchSys());
-    var res = await Promise.all(reqs);
-    if (view.mode !== 'term') return;
-    if (res[0] && res[0].enabled) {
-      CC.ov = res[0];
-      TMUX.enabled = true;
-      TMUX.panes = res[0].local.panes || [];
-      ccProcessHumanInbox(res[0].humanInbox || []);
+    var r = await fetch('api/console/overview');
+    var ov = r.ok ? await r.json() : { enabled: false };
+    if (view.mode !== 'term' || seq !== CC.openSeq) return;
+    if (!ov || !ov.enabled) {
+      clearTimeout(paneTimer);
+      clearTimeout(CC.logsFollowTimer);
+      $('#conv').innerHTML = '<div class="empty"><b>tmux 控制台未开启</b>需管理员身份且服务端开启 tmux 桥接</div>';
+      return;
     }
-    if (res[1]) {
-      CC.logs = res[1].entries || [];
-      CC.logsMeta = { oldRelay: !!res[1].oldRelay, remoteErrors: res[1].remoteErrors || [] };
-    }
-    if (includeSys && res[2]) {
-      CC.sys = res[2];
-      var sb = $('#sysbar');
-      if (sb && res[2].mem) sb.outerHTML = sysBarHTML(res[2]);
-    }
-    ccRenderDynamic();
+    CC.ov = ov;
+    HUMAN_UNREAD = 0;
+    TMUX = { enabled: true, panes: ov.local.panes || [], loaded: true };
+    ccProcessHumanInbox(ov.humanInbox || []);
+    ccRenderOverviewParts();
   } catch (e) { /* 网络抖动，下轮继续 */ }
+}
+async function ccLoadSys(seq) {
+  try {
+    var sys = await fetchSys();
+    if (view.mode !== 'term' || seq !== CC.openSeq || !sys) return;
+    CC.sys = sys;
+    ccRenderSysBar();
+  } catch (e) { /* 忽略 */ }
+}
+async function ccLoadLogs(seq, forceRefresh, isFollow) {
+  clearTimeout(CC.logsFollowTimer);
+  CC.logsLoading = true;
+  try {
+    var url = 'api/console/logs?limit=150' + (forceRefresh ? '&refresh=1' : '');
+    var r = await fetch(url);
+    var lg = r.ok ? await r.json() : null;
+    if (view.mode !== 'term' || seq !== CC.openSeq) return;
+    CC.logsLoading = false;
+    if (lg) {
+      CC.logsLoaded = true;
+      CC.logs = lg.entries || [];
+      CC.logsMeta = {
+        oldRelay: !!lg.oldRelay,
+        remoteErrors: lg.remoteErrors || [],
+        refreshing: !!lg.refreshing,
+      };
+      ccRenderLogs();
+      // 服务端命中本机/缓存先行返回、后台正拉远端时，短延迟补拉一次展示最新远端记录
+      if (lg.refreshing) {
+        if (!isFollow) CC.logsFollowLeft = 3;
+        if (CC.logsFollowLeft > 0) {
+          CC.logsFollowLeft--;
+          CC.logsFollowTimer = setTimeout(function () {
+            if (view.mode === 'term' && seq === CC.openSeq) ccLoadLogs(seq, false, true);
+          }, 1800);
+        }
+      } else {
+        CC.logsFollowLeft = 0;
+      }
+    }
+  } catch (e) {
+    CC.logsLoading = false;
+  }
+}
+function refreshConsoleData(includeSys, opts) {
+  if (view.mode !== 'term') return;
+  opts = opts || {};
+  var seq = CC.openSeq;
+  var pOv = ccLoadOverview(seq);
+  var tasks = [pOv];
+  if (opts.logs !== false) tasks.push(ccLoadLogs(seq, !!opts.forceLogs, false));
+  if (includeSys) tasks.push(ccLoadSys(seq));
+  return Promise.all(tasks);
 }
 var ccPollTick = 0;
 async function pollConsole() {
   if (view.mode !== 'term') return;
   if (!document.hidden) {
     ccPollTick++;
-    await refreshConsoleData(ccPollTick % 3 === 0);
+    // 三个接口各自独立更新，logs 降频到每 8 秒（服务端已带缓存+增量），sys 每 12 秒
+    refreshConsoleData(ccPollTick % 3 === 0, { logs: ccPollTick % 2 === 0 });
   }
   if (view.mode === 'term') paneTimer = setTimeout(pollConsole, 4000);
 }
-async function openTermList() {
+function openTermList() {
   current = null; view.mode = 'term'; syncNavBtns(); clearTimeout(liveTimer);
   stopPane(); hideComposer();
+  clearTimeout(CC.logsFollowTimer);
   $('#top').style.display = 'none'; $('#chains').style.display = 'none'; hideUdetail(); hideHits();
   CC.policyDirty = false; CC.polMsg = null; CC.roomMsg = null;
-  var [ov, lg, sys] = await Promise.all([
-    fetch('api/console/overview').then(function (r) { return r.ok ? r.json() : { enabled: false }; }).catch(function () { return { enabled: false }; }),
-    fetch('api/console/logs?limit=150').then(function (r) { return r.ok ? r.json() : { entries: [] }; }).catch(function () { return { entries: [] }; }),
-    fetchSys(),
-  ]);
-  if (view.mode !== 'term') return;
-  if (!ov || !ov.enabled) {
-    $('#conv').innerHTML = '<div class="empty"><b>tmux 控制台未开启</b>需管理员身份且服务端开启 tmux 桥接</div>';
-    return;
-  }
-  CC.ov = ov; CC.logs = lg.entries || []; CC.logsMeta = lg; CC.sys = sys; CC.roomSig = ccRoomSig(ov);
+  var seq = ++CC.openSeq;
+  var ov = CC.ov;
+  var sys = CC.sys;
+  CC.roomSig = ov ? ccRoomSig(ov) : '';
   HUMAN_UNREAD = 0;
-  TMUX = { enabled: true, panes: ov.local.panes || [], loaded: true };
-  ccProcessHumanInbox(ov.humanInbox || []);
-  updateTermBadge((ov.pendingApprovals || []).length);
+  if (ov && ov.enabled) updateTermBadge((ov.pendingApprovals || []).length);
 
+  // 立即渲染总控台壳子与已有缓存快照（0ms 秒开），三个接口独立并发加载、先回先渲染
   var h = '<div class="ccwrap" data-mtab="' + esc(CC.mtab) + '">' +
     '<div class="termbar cc-head"><div class="cc-head-l"><b>总控台</b><span id="ccRoomPill">' +
-    ccRoomPillHTML(ov.room) + '</span></div><div class="cc-head-r">' +
+    (ov ? ccRoomPillHTML(ov.room) : '<span class="cc-rpill"><span class="rdot"></span>连接中…</span>') +
+    '</span></div><div class="cc-head-r">' +
     '<button id="trefresh">刷新</button>' +
     '<button id="ccToggleNew">＋ 新建会话</button>' +
     '<button id="ccToggleRoom"' + (CC.showRoom ? ' class="primary"' : '') + '>房间与权限</button>' +
@@ -2449,7 +2632,7 @@ async function openTermList() {
     (sysBarHTML(sys) || '<div id="sysbar" style="display:none"></div>') +
     '<div id="ccNewBox" style="display:' + (CC.showNew ? '' : 'none') + '">' + ccNewBoxHTML(ov) + '</div>' +
     '<div id="ccRoomPanel" class="cc-panel" style="display:' + (CC.showRoom ? '' : 'none') + '">' + ccRoomPanelHTML(ov) + '</div>' +
-    '<div id="ccPending">' + ccPendingHTML(ov.pendingApprovals) + '</div>' +
+    '<div id="ccPending">' + (ov ? ccPendingHTML(ov.pendingApprovals) : '') + '</div>' +
     '<div class="cc-grid">' +
     '<div class="cc-tree"><div class="cc-col-hd"><span>全部终端（卡片树）</span></div><div id="ccTree">' +
     ccCardTreeHTML(ov, sys) + '</div></div>' +
@@ -2473,7 +2656,7 @@ async function openTermList() {
   conv.innerHTML = h; conv.scrollTop = 0;
   ccSyncFeedLayout();
 
-  $('#trefresh').onclick = function () { refreshConsoleData(true); };
+  $('#trefresh').onclick = function () { refreshConsoleData(true, { logs: true, forceLogs: true }); };
   $('#ccToggleNew').onclick = function () {
     if (window.matchMedia('(max-width:900px)').matches && CC.mtab !== 'overview') {
       ccSetMobileTab('overview');
@@ -2487,6 +2670,7 @@ async function openTermList() {
     CC.showRoom = !CC.showRoom;
     $('#ccRoomPanel').style.display = CC.showRoom ? '' : 'none';
     $('#ccToggleRoom').classList.toggle('primary', CC.showRoom);
+    if (CC.showRoom) ccLoadUpdateInfo(false);
   };
   conv.querySelectorAll('.cc-mtabs button').forEach(function (b) {
     b.onclick = function () { ccSetMobileTab(b.dataset.mt); };
@@ -2557,11 +2741,16 @@ async function openTermList() {
 
   ccBindRoomEvents();
   ccSyncTargetSelect();
+  CC.logsLoading = true;
   ccRenderLogs();
   ccBindDynamicEvents();
   ccPollTick = 0;
   paneTimer = setTimeout(pollConsole, 4000);
   render($('#q').value.trim());
+  // 三个接口各自独立请求、先回先渲染
+  ccLoadOverview(seq);
+  ccLoadSys(seq);
+  ccLoadLogs(seq, false, false);
 }
 function openRemotePane(hostId, hostName, ag) {
   openPane({ id: ag.id, session: ag.session, cmd: ag.agent || 'agent', cwd: ag.cwd || '' },

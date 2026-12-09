@@ -13,7 +13,9 @@ process.env.AGBRIDGE_DIR = TMP;
 
 const net = require('../tools/bridge-network');
 const bridge = require('../tools/bridge');
-const { trackLocalState } = require('../server');
+const autoUpdater = require('../tools/auto-update');
+const { trackLocalState, dedupeRoomNodes } = require('../server');
+const { execFileSync } = require('node:child_process');
 
 test.after(() => {
   fs.rmSync(TMP, { recursive: true, force: true });
@@ -234,12 +236,22 @@ test('跨机中转支持心跳菜单/权限广播、RPC 转发、热更新权限
   assert.equal(lg.entries.length, 1);
   assert.equal(lg.entries[0].id, 'b-1');
 
-  // join({ replace: true }) 与 leave()
+  // join({ replace: true }) 同一房间沿用旧 key（不重复造 ID），换房间才生成新 key
   const joinedId = await net.join(addr, 'ui-box', group, { replace: true });
   assert.ok(/^[a-f0-9]{24}$/.test(joinedId));
   assert.equal(net.readConfig().name, 'ui-box');
+  const rejoinedId = await net.join(addr, 'ui-box-2', group, { replace: true });
+  assert.equal(rejoinedId, joinedId);
+  assert.equal(net.readConfig().name, 'ui-box-2');
   net.leave();
   assert.equal(net.readConfig(), null);
+
+  // callPooled 复用连接并转发增量 since 参数
+  const listPooled = await net.callPooled(cfgA, 'list');
+  assert.equal(listPooled.length, 2);
+  const lgPooled = await net.callPooled(cfgA, 'logs', { key: keyA, host: idB, limit: 20, since: '2026-12-07T11:00:00Z' });
+  assert.equal(lgPooled.entries.length, 1);
+  net.closePool();
 
   ac.abort();
   await Promise.allSettled([runA, runB]);
@@ -287,4 +299,101 @@ test('取消排队（本地标记 + 合并状态优先级）与 human 控制台�
   assert.equal(remoteMsg.isHuman, true);
   assert.equal(remoteMsg.fromLabel, 'lab/claude');
   assert.equal(remoteMsg.re, 'net-100');
+});
+
+test('dedupeRoomNodes 清理同机重复注册节点，保留同名不同机器与本机节点', () => {
+  const localId = '575338db48c71ef45b191f7d';
+  const sameAgents = [
+    { id: '%1', session: 'fk', agent: 'codex', cwd: '/root/fk' },
+    { id: '%14', session: 'vic', agent: 'codex', cwd: '/root/vic' },
+  ];
+  const sameMailboxes = [{ name: 'firekeeper-a', state: 'online' }];
+  const raw = [
+    { id: localId, name: 'yahboom', version: 2, caps: { logs: true }, agents: [{ id: '%0', session: 'w', agent: 'agy', cwd: '/home' }], mailboxes: [] },
+    // 同一台 chat-linux 重复上线两个 key，选 caps 更多 / id 更小者
+    { id: '83017aa83ec80c4834a73e03', name: 'chat-linux', version: 2, caps: { logs: true }, agents: sameAgents, mailboxes: sameMailboxes },
+    { id: '0ed6994314fe0bb77dcc4255', name: 'chat-linux', version: 2, caps: { logs: true, approve: true }, agents: [...sameAgents].reverse(), mailboxes: sameMailboxes },
+    // 同名但窗格不同的另一台机器，不应被误合并
+    { id: '999999999999999999999999', name: 'chat-linux', version: 2, caps: { logs: true }, agents: [{ id: '%9', session: 'other', agent: 'claude', cwd: '/srv/other' }], mailboxes: [] },
+  ];
+  const deduped = dedupeRoomNodes(raw, localId);
+  assert.equal(deduped.length, 3);
+  assert.ok(deduped.some(n => n.id === localId));
+  assert.ok(deduped.some(n => n.id === '0ed6994314fe0bb77dcc4255'));
+  assert.ok(!deduped.some(n => n.id === '83017aa83ec80c4834a73e03'));
+  assert.ok(deduped.some(n => n.id === '999999999999999999999999'));
+});
+
+test('readLocalLogs 支持按 since 增量过滤', () => {
+  const logFile = path.join(TMP, 'log.jsonl');
+  fs.writeFileSync(logFile, [
+    JSON.stringify({ id: 'inc-1', ts: '2026-12-08T01:00:00.000Z', from: 'a', toName: 'b', kind: 'note', body: 'old', status: 'sent' }),
+    JSON.stringify({ id: 'inc-2', ts: '2026-12-08T02:00:00.000Z', from: 'a', toName: 'b', kind: 'note', body: 'mid', status: 'sent' }),
+    JSON.stringify({ id: 'inc-3', ts: '2026-12-08T03:00:00.000Z', from: 'a', toName: 'b', kind: 'note', body: 'new', status: 'sent' }),
+  ].join('\n') + '\n');
+  const delta = bridge.readLocalLogs(50, { since: '2026-12-08T02:00:00.000Z' });
+  assert.deepEqual(delta.map(e => e.id), ['inc-2', 'inc-3']);
+});
+
+test('auto-update 钩子检测远端更新、脏工作区拦截、ff-only 升级与语法损坏自动回滚', async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'au-test-'));
+  try {
+    const bare = path.join(work, 'remote.git');
+    const src = path.join(work, 'src');
+    const dst = path.join(work, 'dst');
+    const gitSync = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString().trim();
+
+    fs.mkdirSync(bare);
+    gitSync(bare, ['init', '--bare', '-b', 'main']);
+    fs.mkdirSync(src);
+    gitSync(src, ['init', '-b', 'main']);
+    gitSync(src, ['config', 'user.email', 'test@example.com']);
+    gitSync(src, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(src, 'server.js'), 'const ver = 1;\n');
+    gitSync(src, ['add', 'server.js']);
+    gitSync(src, ['commit', '-m', 'init']);
+    gitSync(src, ['remote', 'add', 'origin', bare]);
+    gitSync(src, ['push', '-u', 'origin', 'main']);
+
+    gitSync(work, ['clone', '-b', 'main', bare, dst]);
+    const st0 = await autoUpdater.inspectRepo({ repoDir: dst, remote: 'origin', branch: 'main', fetch: true });
+    assert.equal(st0.behind, 0);
+    assert.equal(st0.dirty, false);
+
+    // 远端推送一个正常新提交
+    fs.writeFileSync(path.join(src, 'server.js'), 'const ver = 2;\n');
+    gitSync(src, ['commit', '-am', 'v2']);
+    gitSync(src, ['push', 'origin', 'main']);
+
+    const st1 = await autoUpdater.inspectRepo({ repoDir: dst, remote: 'origin', branch: 'main', fetch: true });
+    assert.equal(st1.behind, 1);
+    assert.equal(st1.canFastForward, true);
+
+    // 工作区脏时拒绝自动升级
+    fs.writeFileSync(path.join(dst, 'server.js'), 'const dirty = true;\n');
+    const blocked = await autoUpdater.applyUpdate({ repoDir: dst, remote: 'origin', branch: 'main', restart: false });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /未提交改动/);
+    gitSync(dst, ['checkout', '--', 'server.js']);
+
+    // 干净时成功 ff-only 升级
+    const okRes = await autoUpdater.applyUpdate({ repoDir: dst, remote: 'origin', branch: 'main', restart: false });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.updated, true);
+    assert.match(fs.readFileSync(path.join(dst, 'server.js'), 'utf8'), /ver = 2/);
+
+    // 远端推送语法损坏的提交 → 升级后自动校验失败并回滚
+    const goodHead = okRes.head;
+    fs.writeFileSync(path.join(src, 'server.js'), 'function broken( {\n');
+    gitSync(src, ['commit', '-am', 'broken syntax']);
+    gitSync(src, ['push', 'origin', 'main']);
+
+    const badRes = await autoUpdater.applyUpdate({ repoDir: dst, remote: 'origin', branch: 'main', restart: false });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.rolledBack, true);
+    assert.equal(gitSync(dst, ['rev-parse', 'HEAD']), goodHead);
+    assert.match(fs.readFileSync(path.join(dst, 'server.js'), 'utf8'), /ver = 2/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
 });

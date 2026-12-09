@@ -1382,7 +1382,23 @@ async function tmuxPanes() {
   });
   return bindPanes(panes, { procs: readProcs(), claude: claudeSessionFiles(), fdLinks: procFdLinks });
 }
-// ---------- 窗格 ↔ 会话绑定 ----------
+const TMUX_PANES_TTL = 1500;
+let tmuxPanesCache = { ts: 0, data: null, inflight: null };
+function invalidateTmuxPanesCache() { tmuxPanesCache.ts = 0; tmuxPanesCache.data = null; }
+async function tmuxPanesCached(force = false) {
+  const now = Date.now();
+  if (!force && tmuxPanesCache.data && now - tmuxPanesCache.ts < TMUX_PANES_TTL) {
+    return tmuxPanesCache.data;
+  }
+  if (!tmuxPanesCache.inflight) {
+    tmuxPanesCache.inflight = tmuxPanes().then((rows) => {
+      tmuxPanesCache.data = rows;
+      tmuxPanesCache.ts = Date.now();
+      return rows;
+    }).finally(() => { tmuxPanesCache.inflight = null; });
+  }
+  return tmuxPanesCache.inflight;
+}
 // 网页会话视图的控制条要知道「这条历史对应哪个窗格」：只按 cwd / 项目名猜，同一目录开了
 // 几个 agent 就会串台（发错窗格、关错窗格）。这里给每个窗格标上它正在跑的会话 id（sid / ssrc）：
 //   claude：CLI 自己在 ~/.claude/sessions/<pid>.json 记了 pid ↔ sessionId ↔ cwd（新版还带
@@ -1517,12 +1533,16 @@ function readProcs() {
   return procs;
 }
 // 进程树 RSS：从 pane_pid 起沿子进程求和（CLI 还会 fork node / rg / shell 等）
-function subtreeRss(procs, pid) {
+function buildProcKids(procs) {
   const kids = new Map();
   for (const [p, st] of procs) {
     if (!kids.has(st.ppid)) kids.set(st.ppid, []);
     kids.get(st.ppid).push(p);
   }
+  return kids;
+}
+function subtreeRss(procs, pid, prebuiltKids) {
+  const kids = prebuiltKids || buildProcKids(procs);
   let sum = 0;
   const seen = new Set(), q = [pid];
   while (q.length) {
@@ -1541,8 +1561,9 @@ function sysSnapshot(panes) {
   const memTotal = mi.MemTotal || os.totalmem();
   const memAvail = mi.MemAvailable !== undefined ? mi.MemAvailable : os.freemem();
   const procs = readProcs();
+  const kids = buildProcKids(procs);
   const paneMem = {};
-  for (const pn of panes) if (pn.pid) paneMem[pn.id] = subtreeRss(procs, pn.pid);
+  for (const pn of panes) if (pn.pid) paneMem[pn.id] = subtreeRss(procs, pn.pid, kids);
   // 每个 agent 会话的开销：现有 agent 窗格进程树 RSS 的中位数（刚启动、还没干活的树
   // 太小，不足 64MB 的不当样本）；一个样本都没有就按默认值
   const samples = panes.filter((p) => p.claude && paneMem[p.id] > 64 * 1024 * 1024)
@@ -1699,10 +1720,111 @@ function paneState(raw) {
 
 const bridgeNet = require('./tools/bridge-network.js');
 const { readMailboxes, mailboxRows } = require('./tools/bridge-mailboxes.js');
+const autoUpdater = require('./tools/auto-update.js');
 let _bridgeMod = null;
 function getBridge() {
   if (!_bridgeMod) _bridgeMod = require('./tools/bridge.js');
   return _bridgeMod;
+}
+
+// ---------- 内部自动升级与重启钩子 ----------
+function readAutoUpdateConfig() {
+  let raw = USER_CFG && USER_CFG.autoUpdate;
+  try {
+    const fresh = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    if (fresh && typeof fresh.autoUpdate === 'object') raw = fresh.autoUpdate;
+  } catch { /* 无 config.json 时走内存/环境变量 */ }
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const enabled = process.env.AUTO_UPDATE !== undefined
+    ? !['0', 'false', 'no'].includes(String(process.env.AUTO_UPDATE).toLowerCase())
+    : !!obj.enabled;
+  const intervalSec = Math.max(30, Math.min(86400, Number(process.env.AUTO_UPDATE_INTERVAL || obj.intervalSec || 300) || 300));
+  const remote = String(process.env.AUTO_UPDATE_REMOTE || obj.remote || 'origin').trim() || 'origin';
+  const branch = String(process.env.AUTO_UPDATE_BRANCH || obj.branch || 'main').trim() || 'main';
+  const restartCmd = String(process.env.AUTO_UPDATE_RESTART_CMD || obj.restartCmd || '').trim();
+  return { enabled, intervalSec, remote, branch, restartCmd };
+}
+function writeAutoUpdateConfig(patch) {
+  let fileCfg = {};
+  try { fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { fileCfg = {}; }
+  if (!fileCfg || typeof fileCfg !== 'object' || Array.isArray(fileCfg)) fileCfg = {};
+  const cur = readAutoUpdateConfig();
+  const next = {
+    enabled: patch.enabled !== undefined ? !!patch.enabled : cur.enabled,
+    intervalSec: patch.intervalSec !== undefined
+      ? Math.max(30, Math.min(86400, Math.round(Number(patch.intervalSec) || 300)))
+      : cur.intervalSec,
+    remote: cur.remote,
+    branch: cur.branch,
+    ...(cur.restartCmd ? { restartCmd: cur.restartCmd } : {}),
+  };
+  fileCfg.autoUpdate = next;
+  const tmp = CONFIG_PATH + '.' + crypto.randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2) + '\n');
+  fs.renameSync(tmp, CONFIG_PATH);
+  USER_CFG = fileCfg;
+  return readAutoUpdateConfig();
+}
+const autoUpdateRuntime = {
+  timer: null,
+  busy: false,
+  lastStatus: null,
+  lastError: '',
+  lastApplied: null,
+};
+function stopAutoUpdateHook() {
+  if (autoUpdateRuntime.timer) {
+    clearInterval(autoUpdateRuntime.timer);
+    autoUpdateRuntime.timer = null;
+  }
+}
+async function runAutoUpdateCheck(applyIfBehind = false) {
+  if (autoUpdateRuntime.busy) return { ok: false, busy: true, error: '正在检查或升级中，请稍候' };
+  autoUpdateRuntime.busy = true;
+  const cfg = readAutoUpdateConfig();
+  try {
+    if (applyIfBehind) {
+      const res = await autoUpdater.applyUpdate({
+        repoDir: __dirname,
+        remote: cfg.remote,
+        branch: cfg.branch,
+        restartCmd: cfg.restartCmd,
+        restart: true,
+        allowSelfExit: true,
+      });
+      autoUpdateRuntime.lastStatus = res;
+      autoUpdateRuntime.lastError = res.ok ? '' : String(res.error || '');
+      if (res.updated) {
+        autoUpdateRuntime.lastApplied = { at: Date.now(), from: res.fromHead, to: res.shortHead, restart: res.restart };
+        console.log(`[auto-update] 检测到新版本，已升级 ${res.fromHead} -> ${res.shortHead}，重启方式：${res.restart && res.restart.method}`);
+      }
+      return res;
+    }
+    const info = await autoUpdater.inspectRepo({
+      repoDir: __dirname,
+      remote: cfg.remote,
+      branch: cfg.branch,
+      fetch: true,
+    });
+    autoUpdateRuntime.lastStatus = info;
+    autoUpdateRuntime.lastError = '';
+    return info;
+  } catch (e) {
+    const msg = String(e.message || e);
+    autoUpdateRuntime.lastError = msg;
+    return { ok: false, error: msg };
+  } finally {
+    autoUpdateRuntime.busy = false;
+  }
+}
+function startAutoUpdateHook() {
+  stopAutoUpdateHook();
+  const cfg = readAutoUpdateConfig();
+  if (!cfg.enabled) return;
+  autoUpdateRuntime.timer = setInterval(() => {
+    runAutoUpdateCheck(true).catch(() => {});
+  }, cfg.intervalSec * 1000);
+  autoUpdateRuntime.timer.unref?.();
 }
 
 // ---------- 总控台：本机状态跳变追踪 & 跨机房间运行时 ----------
@@ -1840,8 +1962,170 @@ async function bootUiRoom() {
 }
 
 async function shutdownUiRoom() {
+  stopAutoUpdateHook();
   stopEmbeddedNode();
   await stopEmbeddedRelay();
+  bridgeNet.closePool();
+}
+
+// 同一台机器因重复运行 agbridge up / 重新加入房间产生多个 key 时，上报的 name 与窗格/信箱集合完全一致；
+// 按确定性规则（协议版本高 > 开启权限多 > id 字典序小）去重，避免界面重复卡片和重复跨机拉日志。
+function nodeContentFingerprint(n) {
+  const ags = Array.isArray(n && n.agents) ? n.agents : [];
+  const mbs = Array.isArray(n && n.mailboxes) ? n.mailboxes : [];
+  if (!ags.length && !mbs.length) return '';
+  const agSig = ags.map((a) => `${a.id || ''}:${a.session || ''}:${a.agent || ''}:${a.cwd || ''}`).sort().join(',');
+  const mbSig = mbs.map((m) => String(m.name || '')).sort().join(',');
+  return `${String(n.name || '')}|${agSig}|${mbSig}`;
+}
+function nodeCapsScore(n) {
+  const c = n && n.caps;
+  if (!c || typeof c !== 'object') return 0;
+  return (c.approve ? 1 : 0) + (c.control ? 1 : 0) + (c.manage ? 1 : 0) + (c.logs ? 1 : 0);
+}
+function preferNode(a, b) {
+  const va = Number(a.version) || 1, vb = Number(b.version) || 1;
+  if (va !== vb) return va > vb ? a : b;
+  const ca = nodeCapsScore(a), cb = nodeCapsScore(b);
+  if (ca !== cb) return ca > cb ? a : b;
+  return String(a.id || '') <= String(b.id || '') ? a : b;
+}
+function dedupeRoomNodes(nodes, localId) {
+  if (!Array.isArray(nodes)) return [];
+  const out = [];
+  const byFp = new Map();
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object') continue;
+    if (localId && n.id === localId) {
+      out.push(n);
+      continue;
+    }
+    const fp = nodeContentFingerprint(n);
+    if (!fp) {
+      out.push(n);
+      continue;
+    }
+    const prevIdx = byFp.get(fp);
+    if (prevIdx === undefined) {
+      byFp.set(fp, out.length);
+      out.push(n);
+    } else {
+      out[prevIdx] = preferNode(out[prevIdx], n);
+    }
+  }
+  return out;
+}
+
+const RELAY_LIST_TTL = 3500;
+const RELAY_LIST_STALE_MAX = 15000;
+let relayListCache = { key: '', ts: 0, nodes: null, inflight: null };
+function invalidateRelayCache() {
+  relayListCache.ts = 0;
+  relayListCache.nodes = null;
+}
+async function relayListCached(cfg, force = false) {
+  const key = `${cfg.host}:${cfg.port}#${cfg.group}`;
+  const now = Date.now();
+  const age = now - relayListCache.ts;
+  const hasCached = relayListCache.key === key && Array.isArray(relayListCache.nodes);
+  if (!force && hasCached && age < RELAY_LIST_TTL) {
+    return relayListCache.nodes;
+  }
+  const fetchFresh = () => {
+    if (relayListCache.inflight && relayListCache.key === key) return relayListCache.inflight;
+    relayListCache.key = key;
+    relayListCache.inflight = bridgeNet.callPooled(cfg, 'list', undefined, 'ctrl').then((nodes) => {
+      if (Array.isArray(nodes)) {
+        relayListCache.nodes = nodes;
+        relayListCache.ts = Date.now();
+      }
+      return nodes;
+    }).finally(() => {
+      if (relayListCache.key === key) relayListCache.inflight = null;
+    });
+    return relayListCache.inflight;
+  };
+  // 15 秒内有快照时先秒回并后台静默刷新，避免跨机 RTT 拖慢总控台进入
+  if (!force && hasCached && age < RELAY_LIST_STALE_MAX) {
+    fetchFresh().catch(() => {});
+    return relayListCache.nodes;
+  }
+  return fetchFresh();
+}
+
+const REMOTE_LOGS_TTL = 10000;
+const COLD_LOGS_BUDGET_MS = 400;
+const REMOTE_LOGS_CACHE = new Map(); // peerId -> { entries, fetchedAt, lastTs, inflight, error, oldRelay }
+
+function mergePeerEntries(prev, next, maxKeep = 300) {
+  const byKey = new Map();
+  let seq = 0;
+  for (const list of [prev || [], next || []]) {
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue;
+      const k = e.id ? `${e.id}|${e.status || ''}|${e.ts || ''}` : `a-${++seq}`;
+      byKey.set(k, e);
+    }
+  }
+  const merged = [...byKey.values()];
+  merged.sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
+  return merged.length > maxKeep ? merged.slice(merged.length - maxKeep) : merged;
+}
+
+function maxEntryTs(entries) {
+  let max = '';
+  for (const e of entries || []) {
+    if (e && typeof e.ts === 'string' && e.ts > max) max = e.ts;
+  }
+  return max;
+}
+
+function refreshPeerLogs(cfg, peer, limit) {
+  let rec = REMOTE_LOGS_CACHE.get(peer.id);
+  if (!rec) {
+    rec = { entries: null, fetchedAt: 0, lastTs: '', inflight: null, error: '', oldRelay: false };
+    REMOTE_LOGS_CACHE.set(peer.id, rec);
+  }
+  if (rec.inflight) return rec.inflight;
+  const reqLimit = Math.min(limit, 120);
+  const payload = { key: cfg.key, host: peer.id, limit: reqLimit };
+  if (rec.entries && rec.lastTs) payload.since = rec.lastTs;
+  rec.inflight = bridgeNet.callPooled(cfg, 'logs', payload, 'logs').then((r) => {
+    if (r && Array.isArray(r.entries)) {
+      rec.entries = (r.incremental && rec.entries)
+        ? mergePeerEntries(rec.entries, r.entries, 300)
+        : r.entries;
+      rec.lastTs = maxEntryTs(rec.entries) || rec.lastTs;
+      rec.fetchedAt = Date.now();
+      rec.error = '';
+      rec.oldRelay = false;
+    }
+  }).catch((e) => {
+    const msg = String(e.message || e);
+    if (/不支持的网络请求/.test(msg)) rec.oldRelay = true;
+    else rec.error = msg;
+    rec.fetchedAt = Date.now();
+  }).finally(() => {
+    rec.inflight = null;
+  });
+  return rec.inflight;
+}
+
+function warmConsoleCaches() {
+  if (!TMUX_UI) return;
+  const cfg = bridgeNet.readConfig();
+  if (!cfg) return;
+  relayListCached(cfg).then((nodes) => {
+    if (!Array.isArray(nodes)) return;
+    const localId = bridgeNet.machineId(cfg.key);
+    if (!nodes.some((n) => n.id === localId)) return;
+    const deduped = dedupeRoomNodes(nodes, localId);
+    for (const peer of deduped) {
+      if (peer.id !== localId && peer.caps && peer.caps.logs) {
+        refreshPeerLogs(cfg, peer, 120);
+      }
+    }
+  }).catch(() => {});
 }
 
 function sessionInfoOf(pn) {
@@ -1860,7 +2144,7 @@ function sessionInfoOf(pn) {
 }
 
 async function localConsolePanes() {
-  const panes = await tmuxPanes();
+  const panes = await tmuxPanesCached();
   const now = Date.now();
   const rows = await Promise.all(panes.map(async (pn) => {
     let st = { kind: 'unknown', mode: '' };
@@ -1910,8 +2194,9 @@ async function buildConsoleOverview() {
   };
   if (cfg) {
     try {
-      const nodes = await bridgeNet.call(cfg, 'list');
-      if (Array.isArray(nodes)) {
+      const rawNodes = await relayListCached(cfg);
+      if (Array.isArray(rawNodes)) {
+        const nodes = dedupeRoomNodes(rawNodes, localId);
         room.online = nodes.some((n) => n.id === localId);
         room.error = room.online ? '' : (roomRuntime.nodeStatus.error || '本机未上线，可点击「上线连接」或运行 agbridge up');
         room.nodes = nodes.map((n) => ({
@@ -2383,7 +2668,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/tmux/sys') { // 服务器状态 + 「还能再开几个 agent」估算（终端页状态条轮询）
       if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
-      sendJSON(res, sysSnapshot(await tmuxPanes())); return;
+      sendJSON(res, sysSnapshot(await tmuxPanesCached())); return;
     }
     if (p === '/api/tmux/pane') { // 抓屏 + 状态解析；lite=1 只回状态（会话控制条轮询用）
       if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
@@ -2454,7 +2739,8 @@ const server = http.createServer(async (req, res) => {
       if (cmd) args.push('--', cmd + ' ; exec "${SHELL:-/bin/bash}"');
       try {
         const paneId = (await tmux(args)).trim();
-        sendJSON(res, { ok: true, pane: (await tmuxPanes()).find((x) => x.id === paneId) || null });
+        invalidateTmuxPanesCache();
+        sendJSON(res, { ok: true, pane: (await tmuxPanesCached(true)).find((x) => x.id === paneId) || null });
       } catch (e) {
         const m = String(e.message || e).split('\n')[0];
         sendJSON(res, { error: /^duplicate session/.test(m) ? '会话名已存在：' + name : m }, 500);
@@ -2467,7 +2753,7 @@ const server = http.createServer(async (req, res) => {
       try { body = JSON.parse(await readBody(req)); } catch { /* */ }
       const t = String(body.t || '');
       if (!PANE_RE.test(t)) { sendJSON(res, { error: 'bad target' }, 400); return; }
-      try { await tmux(['kill-pane', '-t', t]); sendJSON(res, { ok: true }); }
+      try { await tmux(['kill-pane', '-t', t]); invalidateTmuxPanesCache(); sendJSON(res, { ok: true }); }
       catch (e) { sendJSON(res, { error: String(e.message || e).split('\n')[0] }, 500); }
       return;
     }
@@ -2500,6 +2786,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/console/logs') {
       if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
       const limit = Math.max(10, Math.min(300, +(url.searchParams.get('limit') || 150) || 150));
+      const forceRefresh = url.searchParams.get('refresh') === '1';
       const bridge = getBridge();
       const cfg = bridgeNet.readConfig();
       const localId = cfg ? bridgeNet.machineId(cfg.key) : 'local';
@@ -2508,28 +2795,53 @@ const server = http.createServer(async (req, res) => {
       const machineNames = { [localId]: localName };
       const remoteErrors = [];
       let oldRelay = false;
+      let refreshing = false;
       if (cfg) {
         try {
-          const nodes = await bridgeNet.call(cfg, 'list');
-          if (Array.isArray(nodes)) {
+          const rawNodes = await relayListCached(cfg);
+          if (Array.isArray(rawNodes)) {
+            const nodes = dedupeRoomNodes(rawNodes, localId);
+            const alivePeers = new Set();
             for (const n of nodes) machineNames[n.id] = n.name;
             const selfOnline = nodes.some((n) => n.id === localId);
             if (selfOnline) {
               const peers = nodes.filter((n) => n.id !== localId && n.caps && n.caps.logs);
-              await Promise.all(peers.map(async (peer) => {
-                try {
-                  const r = await bridgeNet.call(cfg, 'logs', {
-                    key: cfg.key, host: peer.id, limit: Math.min(limit, 120),
-                  });
-                  if (r && Array.isArray(r.entries)) {
-                    sources.push({ machineId: peer.id, machineName: peer.name, entries: r.entries });
-                  }
-                } catch (e) {
-                  const msg = String(e.message || e);
-                  if (/不支持的网络请求/.test(msg)) oldRelay = true;
-                  else remoteErrors.push({ host: peer.name, error: msg });
+              const coldPromises = [];
+              const now = Date.now();
+              for (const peer of peers) {
+                alivePeers.add(peer.id);
+                const rec = REMOTE_LOGS_CACHE.get(peer.id);
+                const isCold = !rec || rec.entries === null;
+                const isStale = forceRefresh || isCold || (now - rec.fetchedAt >= REMOTE_LOGS_TTL);
+                if (isStale) {
+                  const pr = refreshPeerLogs(cfg, peer, limit);
+                  if (isCold) coldPromises.push(pr);
+                  refreshing = true;
+                } else if (rec.inflight) {
+                  refreshing = true;
                 }
-              }));
+              }
+              // 冷启动首个请求最多小等 400ms（局域网节点可直接命中，慢速广域网节点转后台刷新不阻塞）
+              if (coldPromises.length) {
+                await Promise.race([
+                  Promise.allSettled(coldPromises),
+                  new Promise((r) => setTimeout(r, COLD_LOGS_BUDGET_MS)),
+                ]);
+              }
+              refreshing = false;
+              for (const peer of peers) {
+                const rec = REMOTE_LOGS_CACHE.get(peer.id);
+                if (!rec) continue;
+                if (rec.inflight) refreshing = true;
+                if (Array.isArray(rec.entries)) {
+                  sources.push({ machineId: peer.id, machineName: peer.name, entries: rec.entries });
+                }
+                if (rec.oldRelay) oldRelay = true;
+                else if (rec.error) remoteErrors.push({ host: peer.name, error: rec.error });
+              }
+              for (const id of REMOTE_LOGS_CACHE.keys()) {
+                if (!alivePeers.has(id)) REMOTE_LOGS_CACHE.delete(id);
+              }
             }
           }
         } catch { /* 中转不可达时仍返回本机日志 */ }
@@ -2538,6 +2850,7 @@ const server = http.createServer(async (req, res) => {
         entries: bridge.mergeBridgeLogs(sources, machineNames, limit),
         remoteErrors,
         oldRelay,
+        refreshing,
       });
       return;
     }
@@ -2554,11 +2867,12 @@ const server = http.createServer(async (req, res) => {
           sendJSON(res, await approveLocalPane(target, body));
         } else {
           if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
-          const r = await bridgeNet.call(cfg, 'approve', {
+          const r = await bridgeNet.callPooled(cfg, 'approve', {
             key: cfg.key, host, target,
             choice: body.choice, nav: !!body.nav, enter: !!body.enter,
             expectedQuestion: String(body.expectedQuestion || ''),
           });
+          invalidateRelayCache();
           sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
         }
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
@@ -2596,7 +2910,7 @@ const server = http.createServer(async (req, res) => {
         const localId = cfg ? bridgeNet.machineId(cfg.key) : '';
         if (cfg && host && host !== localId && host !== cfg.name) {
           try {
-            await bridgeNet.call(cfg, 'cancel', { key: cfg.key, host, id });
+            await bridgeNet.callPooled(cfg, 'cancel', { key: cfg.key, host, id });
           } catch (e) {
             remoteNote = '本机已标为取消，远端节点未响应：' + String(e.message || e);
           }
@@ -2614,7 +2928,7 @@ const server = http.createServer(async (req, res) => {
       if (!cfg) { sendJSON(res, { error: '本机尚未加入跨机房间' }, 400); return; }
       if (!host || !PANE_RE.test(t)) { sendJSON(res, { error: 'bad request' }, 400); return; }
       try {
-        const r = await bridgeNet.call(cfg, 'capture', { key: cfg.key, host, target: t, lines });
+        const r = await bridgeNet.callPooled(cfg, 'capture', { key: cfg.key, host, target: t, lines });
         sendJSON(res, r);
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
       return;
@@ -2634,7 +2948,7 @@ const server = http.createServer(async (req, res) => {
         sendJSON(res, { error: 'bad request' }, 400); return;
       }
       try {
-        const r = await bridgeNet.call(cfg, 'input', { key: cfg.key, host, target: t, text, keys });
+        const r = await bridgeNet.callPooled(cfg, 'input', { key: cfg.key, host, target: t, text, keys });
         sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
       return;
@@ -2651,12 +2965,13 @@ const server = http.createServer(async (req, res) => {
         sendJSON(res, { error: 'bad request' }, 400); return;
       }
       try {
-        const r = await bridgeNet.call(cfg, action, {
+        const r = await bridgeNet.callPooled(cfg, action, {
           key: cfg.key, host,
           session: String(body.session || '').trim(),
           agent: String(body.agent || '').trim(),
           cwd: String(body.cwd || '').trim(),
         });
+        invalidateRelayCache();
         sendJSON(res, { ok: true, ...(r && typeof r === 'object' ? r : {}) });
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
       return;
@@ -2692,6 +3007,8 @@ const server = http.createServer(async (req, res) => {
           const address = `${adv}:${port}`;
           const id = await bridgeNet.join(address, name, group, { replace: true });
           writeUiRoom({ hostRelay: true, relayPort: port, relayAddress: address, autoConnect: true });
+          invalidateRelayCache();
+          REMOTE_LOGS_CACHE.clear();
           const cfg = bridgeNet.readConfig();
           startEmbeddedNode(cfg);
           sendJSON(res, { ok: true, id, address, name, roomCode: bridgeNet.formatRoomCode(address, group) });
@@ -2703,8 +3020,16 @@ const server = http.createServer(async (req, res) => {
           await stopEmbeddedRelay();
           const id = await bridgeNet.join(parsed.address, name, parsed.group, { replace: true });
           writeUiRoom({ hostRelay: false, autoConnect: true });
+          invalidateRelayCache();
+          REMOTE_LOGS_CACHE.clear();
           const cfg = bridgeNet.readConfig();
-          startEmbeddedNode(cfg);
+          // 若本机已有外部 agbridge up 用同一 ID 在线，不重复起内嵌节点
+          let alreadyOnline = false;
+          try {
+            const nodes = await relayListCached(cfg, true);
+            alreadyOnline = Array.isArray(nodes) && nodes.some((n) => n.id === id);
+          } catch { /* */ }
+          if (!alreadyOnline) startEmbeddedNode(cfg);
           sendJSON(res, { ok: true, id, address: parsed.address, name });
           return;
         }
@@ -2712,13 +3037,23 @@ const server = http.createServer(async (req, res) => {
           const cfg = bridgeNet.readConfig();
           if (!cfg) { sendJSON(res, { error: '本机尚未配置房间' }, 400); return; }
           writeUiRoom({ ...(readUiRoom() || {}), autoConnect: true });
-          startEmbeddedNode(cfg);
+          invalidateRelayCache();
+          const selfId = bridgeNet.machineId(cfg.key);
+          let alreadyOnline = false;
+          try {
+            const nodes = await relayListCached(cfg, true);
+            alreadyOnline = Array.isArray(nodes) && nodes.some((n) => n.id === selfId);
+          } catch { /* */ }
+          if (!alreadyOnline) startEmbeddedNode(cfg);
           sendJSON(res, { ok: true });
           return;
         }
         if (action === 'leave') {
           stopEmbeddedNode();
           await stopEmbeddedRelay();
+          bridgeNet.closePool();
+          invalidateRelayCache();
+          REMOTE_LOGS_CACHE.clear();
           removeUiRoom();
           bridgeNet.leave();
           sendJSON(res, { ok: true });
@@ -2727,6 +3062,57 @@ const server = http.createServer(async (req, res) => {
         sendJSON(res, { error: '未知房间操作' }, 400);
       } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
       return;
+    }
+    if (p === '/api/console/update') {
+      if (!TMUX_UI || !admin) { sendJSON(res, { error: 'tmux 桥接未开启' }, 403); return; }
+      if (req.method === 'GET') {
+        const cfg = readAutoUpdateConfig();
+        const doFetch = url.searchParams.get('fetch') === '1';
+        try {
+          const status = doFetch
+            ? await runAutoUpdateCheck(false)
+            : await autoUpdater.inspectRepo({ repoDir: __dirname, remote: cfg.remote, branch: cfg.branch, fetch: false });
+          sendJSON(res, {
+            ok: true,
+            status,
+            config: cfg,
+            busy: autoUpdateRuntime.busy,
+            lastError: autoUpdateRuntime.lastError,
+            lastApplied: autoUpdateRuntime.lastApplied,
+          });
+        } catch (e) {
+          sendJSON(res, { ok: false, error: String(e.message || e), config: cfg }, 500);
+        }
+        return;
+      }
+      if (req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse(await readBody(req)); } catch { /* */ }
+        const action = String(body.action || '');
+        try {
+          if (action === 'check') {
+            const status = await runAutoUpdateCheck(false);
+            sendJSON(res, { ok: !!status.ok, status, config: readAutoUpdateConfig(), error: status.error || '' });
+            return;
+          }
+          if (action === 'apply') {
+            const result = await runAutoUpdateCheck(true);
+            sendJSON(res, { ok: !!result.ok, result, config: readAutoUpdateConfig(), error: result.error || '' });
+            return;
+          }
+          if (action === 'config') {
+            const next = writeAutoUpdateConfig({
+              enabled: body.enabled,
+              intervalSec: body.intervalSec,
+            });
+            startAutoUpdateHook();
+            sendJSON(res, { ok: true, config: next });
+            return;
+          }
+          sendJSON(res, { error: '未知升级操作' }, 400);
+        } catch (e) { sendJSON(res, { error: String(e.message || e) }, 400); }
+        return;
+      }
     }
     sendJSON(res, { error: 'not found' }, 404);
   } catch (e) {
@@ -2746,7 +3132,7 @@ module.exports = {
   stripAnsi, paneState, bindPanes, // tmux 桥接的纯函数
   tmuxPaste, TMUX_KEYS, // 往窗格灌文本（括号粘贴）与具名键白名单，agbridge 复用
   parseMeminfo, parseProcStat, subtreeRss, sysSnapshot, // 服务器状态
-  trackLocalState, defaultAdvertiseHost, // 总控台状态追踪
+  trackLocalState, defaultAdvertiseHost, dedupeRoomNodes, // 总控台状态追踪与去重
 };
 
 if (require.main === module) {
@@ -2771,7 +3157,12 @@ if (require.main === module) {
     if (!SECURE_COOKIE) console.log('  （SECURE_COOKIE=0：cookie 不带 Secure，仅供本地 http 调试）');
     // 启动后台预热索引（不阻塞 listen 回调），首个请求即可命中缓存
     setTimeout(() => { try { refreshIndex(true); } catch { /* */ } }, 100).unref?.();
-    if (TMUX_UI) bootUiRoom().catch(() => {});
+    if (TMUX_UI) {
+      bootUiRoom().catch(() => {});
+      // 后台预热中转节点清单与远端日志缓存，让首次打开总控台直接秒出
+      setTimeout(warmConsoleCaches, 600).unref?.();
+      startAutoUpdateHook();
+    }
   });
   // 退出前把索引与 blob 落盘（pm2 stop / Ctrl-C）
   const flush = () => {

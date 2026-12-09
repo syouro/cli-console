@@ -126,8 +126,18 @@ async function join(address, name, group, options = {}) {
   if (!url.hostname || !url.port || +url.port < 1 || +url.port > 65535 || !/^tls:\/\/[^/?#@]+$/.test(url.href)) {
     throw new Error('中转地址格式为 host:port');
   }
-  const key = crypto.randomBytes(32).toString('hex');
-  const config = { host: url.hostname.replace(/^\[|\]$/g, ''), port: +url.port, group, key, name };
+  let existing = null;
+  if (options.replace) {
+    try { existing = readConfig(); } catch { existing = null; }
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const port = +url.port;
+  // 同一中转与同一房间重新加入时沿用旧 key，避免同一台机器产生重复 machineId 节点
+  const key = (existing && existing.host === host && existing.port === port
+    && existing.group === group && KEY.test(existing.key))
+    ? existing.key
+    : crypto.randomBytes(32).toString('hex');
+  const config = { host, port, group, key, name };
   await call(config, 'ping'); // Confirm address and invitation before persisting either.
   if (options.replace) {
     writeAtomic(configFile, JSON.stringify(config) + '\n');
@@ -228,6 +238,90 @@ async function call(config, method, data) {
     const request = channel(socket, () => { throw new Error('不支持的请求'); });
     return await request(method, data, data?.sync ? DELIVERY_TIMEOUT + RPC_TIMEOUT : RPC_TIMEOUT * 2);
   } finally { socket.destroy(); }
+}
+
+// 持久 TLS 连接池：服务端轮询 / 跨机查询复用同一条中转长连接，省去每次 ~860ms DHE-3072 握手与 TCP 慢启动
+const POOLED_IDLE_MS = 60000;
+const POOLED_PING_MS = Math.floor(LEASE * 0.6);
+const IDEMPOTENT_METHODS = new Set(['ping', 'list', 'logs', 'capture']);
+const rpcPool = new Map();
+
+function poolKey(config, lane = 'default') {
+  return `${config.host}:${config.port}#${config.group}#${lane}`;
+}
+
+function dropPoolEntry(key, entry) {
+  if (entry.pingTimer) { clearInterval(entry.pingTimer); entry.pingTimer = null; }
+  if (rpcPool.get(key) === entry) rpcPool.delete(key);
+}
+
+async function getPoolChannel(config, lane = 'default') {
+  const key = poolKey(config, lane);
+  let entry = rpcPool.get(key);
+  if (entry && entry.request && entry.socket && !entry.socket.destroyed) {
+    entry.lastUsed = Date.now();
+    return { request: entry.request, reused: true, entry };
+  }
+  if (entry && entry.connecting) {
+    await entry.connecting;
+    if (entry.request && entry.socket && !entry.socket.destroyed) {
+      entry.lastUsed = Date.now();
+      return { request: entry.request, reused: true, entry };
+    }
+  }
+  entry = { socket: null, request: null, connecting: null, lastUsed: Date.now(), pingTimer: null };
+  rpcPool.set(key, entry);
+  entry.connecting = (async () => {
+    const socket = await connect(config);
+    const request = channel(socket, () => { throw new Error('不支持的请求'); });
+    entry.socket = socket;
+    entry.request = request;
+    entry.lastUsed = Date.now();
+    socket.once('close', () => dropPoolEntry(key, entry));
+    entry.pingTimer = setInterval(() => {
+      if (socket.destroyed) return dropPoolEntry(key, entry);
+      if (Date.now() - entry.lastUsed > POOLED_IDLE_MS) {
+        socket.destroy();
+        return;
+      }
+      request('ping', undefined, RPC_TIMEOUT).catch(() => socket.destroy());
+    }, POOLED_PING_MS);
+    entry.pingTimer.unref();
+  })();
+  try {
+    await entry.connecting;
+  } catch (e) {
+    dropPoolEntry(key, entry);
+    throw e;
+  } finally {
+    entry.connecting = null;
+  }
+  return { request: entry.request, reused: false, entry };
+}
+
+async function callPooled(config, method, data, lane = 'default') {
+  const timeout = data?.sync ? DELIVERY_TIMEOUT + RPC_TIMEOUT : RPC_TIMEOUT * 2;
+  const conn = await getPoolChannel(config, lane);
+  try {
+    conn.entry.lastUsed = Date.now();
+    return await conn.request(method, data, timeout);
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    if (conn.reused && IDEMPOTENT_METHODS.has(method) && /连接中断|连接已关闭/.test(msg)) {
+      if (conn.entry.socket && !conn.entry.socket.destroyed) conn.entry.socket.destroy();
+      const fresh = await getPoolChannel(config, lane);
+      fresh.entry.lastUsed = Date.now();
+      return await fresh.request(method, data, timeout);
+    }
+    throw e;
+  }
+}
+
+function closePool() {
+  for (const [key, entry] of [...rpcPool.entries()]) {
+    dropPoolEntry(key, entry);
+    if (entry.socket && !entry.socket.destroyed) entry.socket.destroy();
+  }
 }
 
 function sanitizeMenu(menu) {
@@ -357,7 +451,9 @@ function makeRelay(group) {
             return await dest.request('input', { target: data.target, text: data.text, keys: data.keys });
           }
           if (method === 'logs') {
-            return await dest.request('logs', { limit: data.limit });
+            const payload = { limit: data.limit };
+            if (typeof data.since === 'string' && data.since) payload.since = data.since.slice(0, 40);
+            return await dest.request('logs', payload);
           }
           if (method === 'cancel') {
             return await dest.request('cancel', { id: data.id });
@@ -441,5 +537,5 @@ module.exports = {
   formatRoomCode, parseRoomCode,
   DEFAULT_POLICY, POLICY_KEYS, PROTOCOL_VERSION, readPolicy, writePolicy,
   sanitizeMenu, sanitizeCaps,
-  relay, runNode, call, makeRelay,
+  relay, runNode, call, callPooled, closePool, makeRelay,
 };
