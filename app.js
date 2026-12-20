@@ -1839,7 +1839,7 @@ function ccCardTreeHTML(ov, sys) {
   if (!ov || !ov.local) return '<div class="cc-empty">加载中…</div>';
   var html = '';
   // 1. 本机节点
-  var lp = ov.local.panes || [], lmb = ov.local.mailboxes || [];
+  var lp = ov.local.panes || [], lmb = ov.local.mailboxes || [], linb = ov.local.inboxes || [];
   var lMenu = lp.filter(function (p) { return p.state === 'menu'; }).length;
   var lBusy = lp.filter(function (p) { return p.state === 'busy'; }).length;
   var lIdle = lp.filter(function (p) { return p.state === 'idle'; }).length;
@@ -1849,7 +1849,7 @@ function ccCardTreeHTML(ov, sys) {
     '<span style="font-size:11.5px;color:var(--muted);font-weight:400">' +
     (lMenu ? '🟠 ' + lMenu + ' · ' : '') + '🟢 ' + lBusy + ' · ⚪ ' + lIdle + '（共 ' + lp.length + '）</span>' +
     ccNodeCapsHTML(ov.local.policy, true, false) + '</summary><div class="cc-cards">';
-  if (!lp.length && !lmb.length) {
+  if (!lp.length && !lmb.length && !linb.length) {
     html += '<div class="cc-empty">暂无运行中的 tmux 窗格，可点上方「＋ 新建会话」启动</div>';
   }
   lp.forEach(function (pn, idx) {
@@ -1883,12 +1883,20 @@ function ccCardTreeHTML(ov, sys) {
       '</span><span class="badge">Firekeeper</span></div><div class="cc-card-t">' + esc(mb.name) +
       '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(mb.name) + '">发消息</button></div></div>';
   });
+  linb.forEach(function (ib) {
+    html += '<div class="cc-card"><div class="cc-card-top"><span class="cc-st ' +
+      (ib.state === 'online' ? 'busy' : 'offline') + '">' + (ib.state === 'online' ? '收件箱在线' : '收件箱离线') +
+      '</span><span class="badge">Inbox</span>' +
+      (ib.unread > 0 ? '<span class="cc-cap">' + esc(ib.unread) + ' 未读</span>' : '') +
+      '</div><div class="cc-card-t">' + esc(ib.name) +
+      '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(ib.name) + '">发消息</button></div></div>';
+  });
   html += '</div></details>';
 
   // 2. 远端节点
   var remotes = (ov.room && ov.room.nodes || []).filter(function (n) { return !n.local; });
   remotes.forEach(function (node) {
-    var ags = node.agents || [], mbs = node.mailboxes || [];
+    var ags = node.agents || [], mbs = node.mailboxes || [], inbs = node.inboxes || [];
     var rMenu = ags.filter(function (a) { return a.state === 'menu'; }).length;
     var rBusy = ags.filter(function (a) { return a.state === 'busy'; }).length;
     var rIdle = ags.filter(function (a) { return a.state === 'idle'; }).length;
@@ -1901,7 +1909,7 @@ function ccCardTreeHTML(ov, sys) {
       '<span style="font-size:11.5px;color:var(--muted);font-weight:400">' +
       (rMenu ? '🟠 ' + rMenu + ' · ' : '') + '🟢 ' + rBusy + ' · ⚪ ' + rIdle + '（共 ' + ags.length + '）</span>' +
       ccNodeCapsHTML(node.caps, false, oldNode) + '</summary><div class="cc-cards">';
-    if (!ags.length && !mbs.length) {
+    if (!ags.length && !mbs.length && !inbs.length) {
       html += '<div class="cc-empty">该机器当前没有运行中的 agent 窗格</div>';
     }
     ags.forEach(function (ag, ai) {
@@ -1931,6 +1939,15 @@ function ccCardTreeHTML(ov, sys) {
       html += '<div class="cc-card"><div class="cc-card-top"><span class="cc-st ' +
         (mb.state === 'online' ? 'busy' : 'offline') + '">' + (mb.state === 'online' ? '信箱在线' : '信箱离线') +
         '</span><span class="badge">Firekeeper</span></div><div class="cc-card-t">' + esc(mb.name) +
+        '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(addr) + '">发消息</button></div></div>';
+    });
+    inbs.forEach(function (ib) {
+      var addr = node.name + '/' + ib.name;
+      html += '<div class="cc-card"><div class="cc-card-top"><span class="cc-st ' +
+        (ib.state === 'online' ? 'busy' : 'offline') + '">' + (ib.state === 'online' ? '收件箱在线' : '收件箱离线') +
+        '</span><span class="badge">Inbox</span>' +
+        (ib.unread > 0 ? '<span class="cc-cap">' + esc(ib.unread) + ' 未读</span>' : '') +
+        '</div><div class="cc-card-t">' + esc(ib.name) +
         '</div><div class="cc-acts"><button class="cc-msg-to" data-to="' + esc(addr) + '">发消息</button></div></div>';
     });
     html += '</div></details>';
@@ -1996,6 +2013,9 @@ function ccTargetOptions(ov) {
   (ov.local && ov.local.mailboxes || []).forEach(function (mb) {
     opts.push({ v: mb.name, label: '本机信箱 · ' + mb.name });
   });
+  (ov.local && ov.local.inboxes || []).forEach(function (ib) {
+    opts.push({ v: ib.name, label: '本机收件箱 · ' + ib.name + (ib.unread > 0 ? ' (' + ib.unread + '未读)' : '') });
+  });
   (ov.room && ov.room.nodes || []).filter(function (n) { return !n.local; }).forEach(function (n) {
     (n.agents || []).forEach(function (ag) {
       var v = n.name + '/' + (ag.session || ag.id);
@@ -2003,6 +2023,9 @@ function ccTargetOptions(ov) {
     });
     (n.mailboxes || []).forEach(function (mb) {
       opts.push({ v: n.name + '/' + mb.name, label: n.name + ' 信箱 · ' + mb.name });
+    });
+    (n.inboxes || []).forEach(function (ib) {
+      opts.push({ v: n.name + '/' + ib.name, label: n.name + ' 收件箱 · ' + ib.name + (ib.unread > 0 ? ' (' + ib.unread + '未读)' : '') });
     });
   });
   return opts;

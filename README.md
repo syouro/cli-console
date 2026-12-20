@@ -187,6 +187,27 @@ agbridge send lab/firekeeper-review ask '跨机消息'
 - 信箱由宿主自行排队，宿主接收或确认重复信件后返回 `sent`，拒收时透传宿主错误；Firekeeper 发件使用 `--from <端点名>`。
 - 脚本集成：`agbridge list --json` 返回 `machines` 与 `members`；`agbridge send --json` 返回包含 `status`（`sent` / `queued` / `error`）、`id`（未生成时为 `null`）与 `to` 的 JSON，失败时附带 `error` 并以非零码退出。
 
+### 通用收件箱与本机回环 HTTP（Windows / 非 tmux Agent）
+
+在没有 `tmux` 的机器（如 Windows 本机、桌面 App 或持久自主运行的 Agent）上，可直接用纯 Node 标准库运行 `agbridge` 加入同一跨机房间，开启文件收件箱与仅监听 `127.0.0.1` 的本机 HTTP 端口供 Agent 定时拉取或长轮询：
+
+```bash
+# 1. 一步加入已有跨机房间（房间码可从总控台「房间与权限」复制）
+node tools/bridge.js join --room "100.x.y.z:7432#<加入码>" win-pc
+
+# 2. 上线并开启收件箱与本机 HTTP 端口（默认 7433，可加 --token <口令>）
+node tools/bridge.js up --inbox fk-workbench --http 7433
+```
+
+- **对端发信**：房间内任意机器或总控台直接 `agbridge send win-pc/fk-workbench ask "请检查 P2-3"`，消息跨机落盘至 `~/.agent-bridge/inboxes/fk-workbench.jsonl`。
+- **本机 Agent 定时检查与回复**（命令行或 HTTP 二选一）：
+  - 命令行：`node tools/bridge.js inbox pull fk-workbench --ack`（支持 `--wait <秒>` / `--json`），回复用 `node tools/bridge.js send <from> reply <id> "收到" --from fk-workbench`。
+  - 本机 HTTP（仅接受 `127.0.0.1` / `localhost` 且拒绝跨站 `Origin`）：
+    - `GET http://127.0.0.1:7433/inbox/fk-workbench?ack=1`（可选 `&wait=25` 长轮询）
+    - `POST http://127.0.0.1:7433/inbox/fk-workbench/ack`（JSON：`{"id":"..."}` 或 `{"all":true}`）
+    - `POST http://127.0.0.1:7433/send`（JSON：`{"to":"<from>","kind":"reply","re":"<id>","body":"收到","from":"fk-workbench"}`）
+    - `GET http://127.0.0.1:7433/list`、`GET http://127.0.0.1:7433/health`
+
 ---
 
 ## 配置说明

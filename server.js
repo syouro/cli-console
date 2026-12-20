@@ -1720,6 +1720,7 @@ function paneState(raw) {
 
 const bridgeNet = require('./tools/bridge-network.js');
 const { readMailboxes, mailboxRows } = require('./tools/bridge-mailboxes.js');
+const { inboxRows } = require('./tools/bridge-inboxes.js');
 const autoUpdater = require('./tools/auto-update.js');
 let _bridgeMod = null;
 function getBridge() {
@@ -1973,10 +1974,12 @@ async function shutdownUiRoom() {
 function nodeContentFingerprint(n) {
   const ags = Array.isArray(n && n.agents) ? n.agents : [];
   const mbs = Array.isArray(n && n.mailboxes) ? n.mailboxes : [];
-  if (!ags.length && !mbs.length) return '';
+  const inbs = Array.isArray(n && n.inboxes) ? n.inboxes : [];
+  if (!ags.length && !mbs.length && !inbs.length) return '';
   const agSig = ags.map((a) => `${a.id || ''}:${a.session || ''}:${a.agent || ''}:${a.cwd || ''}`).sort().join(',');
   const mbSig = mbs.map((m) => String(m.name || '')).sort().join(',');
-  return `${String(n.name || '')}|${agSig}|${mbSig}`;
+  const inbSig = inbs.map((i) => String(i.name || '')).sort().join(',');
+  return `${String(n.name || '')}|${agSig}|${mbSig}|${inbSig}`;
 }
 function nodeCapsScore(n) {
   const c = n && n.caps;
@@ -2170,10 +2173,12 @@ async function localConsolePanes() {
 }
 
 async function buildConsoleOverview() {
+  const stateDir = bridgeStateDir();
   const [localPanes, mailboxes] = await Promise.all([
     localConsolePanes(),
-    mailboxRows(readMailboxes(bridgeStateDir())),
+    mailboxRows(readMailboxes(stateDir)),
   ]);
+  const inboxes = inboxRows(stateDir);
   const policy = bridgeNet.readPolicy();
   const cfg = bridgeNet.readConfig();
   const localId = cfg ? bridgeNet.machineId(cfg.key) : 'local';
@@ -2207,6 +2212,7 @@ async function buildConsoleOverview() {
           caps: n.caps || null,
           agents: Array.isArray(n.agents) ? n.agents : [],
           mailboxes: Array.isArray(n.mailboxes) ? n.mailboxes : [],
+          inboxes: Array.isArray(n.inboxes) ? n.inboxes : [],
         }));
       }
     } catch (e) {
@@ -2261,7 +2267,7 @@ async function buildConsoleOverview() {
     ts: Date.now(),
     local: {
       id: localId, name: localName, online: room.online,
-      policy, panes: localPanes, mailboxes,
+      policy, panes: localPanes, mailboxes, inboxes,
     },
     room,
     pendingApprovals,

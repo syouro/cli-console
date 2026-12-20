@@ -5,10 +5,12 @@
 // 输入框再补回车；对方看到的就是一条开头写着「谁发的、几号、要不要回」的用户消息。
 // 多机：relay [端口] 开中转，invite 查看加入码，join <host:port> [机器名] 加入，up 上线。
 //
-//   agbridge list [--json]                 列出 agent 窗格与 Firekeeper 信箱
+//   agbridge list [--json]                 列出 agent 窗格、Firekeeper 信箱与通用收件箱
 //   agbridge send <to> ask|note "正文"     to = agent 名、会话名、%N 或 机器/agent
 //   agbridge send <to> reply <re-id> "正文"
 //   send --json 输出单条投递回执
+//   agbridge inbox add|rm|list|pull|ack    管理通用收件箱（Windows/非 tmux Agent 定时拉取）
+//   agbridge up [--inbox 名称] [--http [端口]] 上线并可选开启 127.0.0.1 本机 HTTP 接口
 //   agbridge start <[机器/]会话> <claude|codex|agy> <目录>
 //   agbridge stop <[机器/]会话>            关闭由 agbridge start 创建的会话
 //   跨机启动与关闭需在目标机运行 agbridge up --allow-manage
@@ -22,6 +24,10 @@ const os = require('os');
 const crypto = require('node:crypto');
 const network = require('./bridge-network.js');
 const { readMailboxes, mailboxRows, submitMail } = require('./bridge-mailboxes.js');
+const {
+  DEFAULT_HTTP_PORT, assertInboxName, readInboxes, registerInbox, unregisterInbox,
+  inboxRows, receiveInbox, pullInbox, ackInbox, waitForInbox, startInboxHttpServer,
+} = require('./bridge-inboxes.js');
 const { execFile, spawn } = require('child_process');
 const { paneState, tmuxPaste, TMUX_KEYS } = require(path.join(__dirname, '..', 'server.js'));
 
@@ -90,6 +96,7 @@ function agentOf(pid, foregroundOnly) {
 }
 
 async function panes(foregroundOnly = false) {
+  if (process.platform === 'win32') return [];
   const fmt = ['#{pane_id}', '#{session_name}', '#{window_index}', '#{pane_index}',
     '#{pane_current_command}', '#{pane_pid}', '#{pane_current_path}'].join('␟');
   let out;
@@ -166,6 +173,29 @@ function resolveMailbox(mailboxes, all, to) {
     throw new Error(`「${to}」同时匹配 Firekeeper 信箱和 tmux 会话，请用 pane id 或给信箱改名`);
   }
   return mailbox;
+}
+
+function resolveInbox(inboxes, all, to) {
+  const inbox = inboxes.find(p => p.name === to);
+  if (inbox && all.some(p => p.session === to)) {
+    throw new Error(`「${to}」同时匹配收件箱和 tmux 会话，请用 pane id 或给收件箱改名`);
+  }
+  return inbox;
+}
+
+function parseInboxOption(value) {
+  if (!value) return [];
+  const list = Array.isArray(value) ? value : [value];
+  const out = [];
+  for (const item of list) {
+    for (const part of String(item).split(',')) {
+      const name = part.trim();
+      if (!name) continue;
+      assertInboxName(name);
+      if (!out.includes(name)) out.push(name);
+    }
+  }
+  return out;
 }
 
 function nextSeq(from) {
@@ -269,13 +299,30 @@ async function deliver(m, opt, t0 = Date.now()) {
   return { status: 'sent' };
 }
 
+const VALUE_FLAGS = new Set(['--file', '--from', '--for', '--inbox', '--token', '--wait', '--limit', '--room', '--group']);
+
 function parseArgs(argv) {
   const opt = { _: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--file' || a === '--from' || a === '--for') opt[a.slice(2)] = argv[++i];
-    else if (a.startsWith('--')) opt[a.slice(2)] = true;
-    else opt._.push(a);
+    if (VALUE_FLAGS.has(a)) {
+      const key = a.slice(2);
+      const val = argv[++i];
+      if (key === 'inbox') {
+        if (opt.inbox === undefined) opt.inbox = val;
+        else opt.inbox = Array.isArray(opt.inbox) ? [...opt.inbox, val] : [opt.inbox, val];
+      } else {
+        opt[key] = val;
+      }
+    } else if (a === '--http') {
+      const next = argv[i + 1];
+      if (next !== undefined && /^\d+$/.test(next)) opt.http = argv[++i];
+      else opt.http = true;
+    } else if (a.startsWith('--')) {
+      opt[a.slice(2)] = true;
+    } else {
+      opt._.push(a);
+    }
   }
   return opt;
 }
@@ -315,8 +362,13 @@ async function discoverMembers(foregroundOnly = false, options = {}) {
     agentRows(foregroundOnly, options.tracker || null),
     mailboxRows(readMailboxes(HOME)),
   ]);
+  const inboxes = inboxRows(HOME, options.inboxes || []);
   const caps = network.readPolicy(options.cliDefaults || {});
-  return { agents, mailboxes, caps, version: network.PROTOCOL_VERSION };
+  return {
+    agents, mailboxes,
+    ...(inboxes.length ? { inboxes } : {}),
+    caps, version: network.PROTOCOL_VERSION,
+  };
 }
 
 function readLogTail(file, maxBytes) {
@@ -542,19 +594,22 @@ function createNodeHandlers(cliDefaults = {}) {
   };
 }
 
-async function cmdList(opt) {
+async function collectListData(extraInboxes = []) {
   const machines = [], members = [];
   function add(node, prefix, machineId) {
     for (const p of node.agents) members.push({ type: 'tmux', address: prefix + p.id, name: p.session,
       agent: p.agent, state: p.state, cwd: p.cwd, machineId });
     for (const p of node.mailboxes ?? []) members.push({ type: 'mailbox', address: prefix + p.name, name: p.name,
       agent: 'firekeeper', state: p.state, machineId });
+    for (const p of node.inboxes ?? []) members.push({ type: 'inbox', address: prefix + p.name, name: p.name,
+      agent: 'inbox', state: p.state, unread: p.unread ?? 0, machineId });
   }
   let error, haveLocal = false;
+  let localOnline = true;
   try {
     const config = network.readConfig();
     const id = config ? network.machineId(config.key) : null;
-    add(await discoverMembers(), '', id);
+    add(await discoverMembers(false, { inboxes: extraInboxes }), '', id);
     haveLocal = true;
     if (config) {
       const nodes = await network.call(config, 'list').catch(e => { throw new Error('中转不可达：' + e.message); });
@@ -564,20 +619,49 @@ async function cmdList(opt) {
         machines.push({ id: node.id, name: node.name, local });
         if (!local) add(node, host + '/', node.id);
       }
-      if (!machines.some(n => n.local)) console.error('本机尚未上线，运行 agbridge up');
+      localOnline = machines.some(n => n.local);
     }
   } catch (e) {
-    if (!opt.json && !haveLocal) throw e;
+    if (!haveLocal) throw e;
     error = e.message;
-    process.exitCode = 1;
   }
-  if (opt.json) { console.log(JSON.stringify({ machines, members, error })); return; }
+  return { machines, members, error, localOnline };
+}
+
+async function cmdList(opt) {
+  let result;
+  try {
+    result = await collectListData();
+  } catch (e) {
+    if (!opt.json) throw e;
+    console.log(JSON.stringify({ machines: [], members: [], error: e.message }));
+    process.exitCode = 1;
+    return;
+  }
+  const { machines, members, error, localOnline } = result;
+  if (error) process.exitCode = 1;
+  if (opt.json) {
+    const out = { machines, members };
+    if (error !== undefined) out.error = error;
+    console.log(JSON.stringify(out));
+    return;
+  }
   for (const node of machines) console.log(`${node.name}  ${node.id}  在线${node.local ? '（本机）' : ''}`);
+  if (!localOnline && !error && machines.length >= 0 && network.readConfig()) {
+    console.error('本机尚未上线，运行 agbridge up');
+  }
   if (error) console.error(error);
   if (!members.length) { console.log('没有找到 agent 窗格'); return; }
-  const rows = members.map(p => p.type === 'tmux'
-    ? [p.address, p.name, p.agent, p.state, p.cwd, p.address === process.env.TMUX_PANE ? '← 我' : '']
-    : [p.address, '', p.agent, p.state === 'online' ? '在线' : '离线', '', '']);
+  const rows = members.map(p => {
+    if (p.type === 'tmux') {
+      return [p.address, p.name, p.agent, p.state, p.cwd, p.address === process.env.TMUX_PANE ? '← 我' : ''];
+    }
+    if (p.type === 'inbox') {
+      const st = (p.state === 'online' ? '在线' : '离线') + (p.unread > 0 ? ` (${p.unread}未读)` : '');
+      return [p.address, '', p.agent, st, '', ''];
+    }
+    return [p.address, '', p.agent, p.state === 'online' ? '在线' : '离线', '', ''];
+  });
   const w = rows.reduce((a, r) => r.map((c, i) => Math.max(a[i] || 0, String(c).length)), []);
   for (const r of rows) console.log(r.map((c, i) => String(c).padEnd(w[i])).join('  ').trimEnd());
 }
@@ -695,12 +779,19 @@ async function sendBridgeMessage({ to, kind = 'note', re = '', body = '', from =
     return { status, id, to: HUMAN_INBOX };
   }
   const mailboxes = readMailboxes(HOME);
+  const inboxes = readInboxes(HOME);
   const all = await panes();
   const mailbox = resolveMailbox(mailboxes, all, to);
   if (mailbox) {
     const id = 'mail-' + BigInt('0x' + crypto.randomBytes(12).toString('hex'));
     const { status } = await deliverMailbox(mailbox, { id, from: sender, kind, re: kind === 'reply' ? re : '', body: text });
     return { status, id, to };
+  }
+  const inbox = resolveInbox(inboxes, all, to);
+  if (inbox) {
+    const id = nextSeq(sender);
+    const { status } = deliverInbox(inbox.name, { id, from: sender, kind, re: kind === 'reply' ? re : '', body: text });
+    return { status, id, to: inbox.name };
   }
   const dst = resolveTo(all, to, '');
   const id = nextSeq(sender);
@@ -725,7 +816,8 @@ async function cmdSend(opt) {
     if (!body) throw new Error('正文为空');
     if (body.length > MAX_LEN) throw new Error(`正文超过 ${MAX_LEN} 字`);
     const mailboxes = readMailboxes(HOME);
-    const mailboxSender = mailboxes.some(p => p.name === opt.from);
+    const inboxes = readInboxes(HOME);
+    const mailboxSender = mailboxes.some(p => p.name === opt.from) || inboxes.some(p => p.name === opt.from);
     const config = to.includes('/') ? network.readConfig() : null;
     const needPanes = (!config && to !== HUMAN_INBOX) || (process.env.TMUX_PANE && !mailboxSender);
     const all = needPanes ? await panes() : [];
@@ -755,6 +847,13 @@ async function cmdSend(opt) {
       print(status, `已送达 #${id} → ${to}`);
       return;
     }
+    const inbox = resolveInbox(inboxes, all, to);
+    if (inbox) {
+      id = nextSeq(me.name);
+      const { status } = deliverInbox(inbox.name, { id, from, kind, re, body });
+      print(status, `已送达 #${id} → ${inbox.name}（收件箱）`);
+      return;
+    }
     const dst = resolveTo(all, to, me.pane);
     id = nextSeq(me.name);
     const m = { id, from: me.name, to: dst.id, toName: nameOf(all, dst), toSession: dst.session, kind, re, body };
@@ -776,6 +875,13 @@ async function deliverMailbox(mailbox, { id, from, kind, re, body }) {
   catch (e) { logLine({ ...entry, status: 'error', error: e.message }); throw e; }
   logLine({ ...entry, status: 'sent', receipt });
   return { status: 'sent' };
+}
+
+function deliverInbox(inboxName, { id, from, kind, re, body }) {
+  const envText = envelope({ id, from, toName: inboxName, kind, re, body });
+  const result = receiveInbox(HOME, inboxName, { id, from, kind, re: re || '', body, envelope: envText });
+  logLine({ id, from, to: inboxName, toName: inboxName, kind, re: re || '', body, status: 'sent', inbox: inboxName, receipt: result.status });
+  return { status: 'sent', receipt: result.status };
 }
 
 async function dispatch(m, opt) {
@@ -828,6 +934,8 @@ async function receiveRemote({ sender, target, message, now, sync }, selfId) {
   const all = await panes(true);
   const mailbox = resolveMailbox(readMailboxes(HOME), all, target);
   if (mailbox) return deliverMailbox(mailbox, messageData);
+  const inbox = resolveInbox(readInboxes(HOME), all, target);
+  if (inbox) return deliverInbox(inbox.name, messageData);
   const agents = all.filter(p => p.agent);
   const dst = resolveTo(agents, target, sender === selfId ? from : '');
   return dispatchRemote({ ...messageData, to: dst.id, toSession: dst.session, toName: nameOf(agents, dst),
@@ -860,6 +968,53 @@ async function cmdLog(opt) {
   }
 }
 
+async function cmdInbox(opt) {
+  const [, sub = 'list', ...rest] = opt._;
+  if (sub === 'add' || sub === 'open') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：agbridge inbox add <名称>');
+    const rec = registerInbox(HOME, name);
+    if (opt.json) console.log(JSON.stringify({ ok: true, inbox: rec }));
+    else console.log(`已登记收件箱：${name}`);
+    return;
+  }
+  if (sub === 'rm' || sub === 'remove' || sub === 'del') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：agbridge inbox rm <名称> [--purge]');
+    const removed = unregisterInbox(HOME, name, { purge: !!opt.purge });
+    if (opt.json) console.log(JSON.stringify({ ok: true, name, removed, purged: !!opt.purge }));
+    else console.log(removed ? `已移除收件箱：${name}` : `收件箱不存在：${name}`);
+    return;
+  }
+  if (sub === 'list' || sub === 'ls') {
+    const rows = inboxRows(HOME);
+    if (opt.json) { console.log(JSON.stringify({ inboxes: rows })); return; }
+    if (!rows.length) { console.log('还没有登记收件箱，用 agbridge inbox add <名称> 创建'); return; }
+    for (const r of rows) console.log(`${r.name}  在线  未读 ${r.unread}`);
+    return;
+  }
+  if (sub === 'pull' || sub === 'read') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：agbridge inbox pull <名称> [--ack] [--all] [--wait <秒>] [--json]');
+    const waitSec = Number(opt.wait || 0);
+    if (!opt.all && waitSec > 0) await waitForInbox(HOME, name, waitSec);
+    const result = pullInbox(HOME, name, { all: !!opt.all, ack: !!opt.ack, limit: Number(opt.limit || 100) });
+    if (opt.json) { console.log(JSON.stringify(result)); return; }
+    if (!result.messages.length) return;
+    console.log(result.messages.map(m => m.envelope || envelope({ ...m, toName: m.to })).join('\n\n'));
+    return;
+  }
+  if (sub === 'ack') {
+    const [name, ...ids] = rest;
+    if (!name || (!opt.all && !ids.length)) throw new Error('用法：agbridge inbox ack <名称> <消息编号...|--all>');
+    const result = ackInbox(HOME, name, { ids, all: !!opt.all });
+    if (opt.json) console.log(JSON.stringify(result));
+    else console.log(`已确认 ${result.acked} 条，剩余未读 ${result.unread} 条`);
+    return;
+  }
+  throw new Error('用法：agbridge inbox <add|rm|list|pull|ack> ...');
+}
+
 async function main() {
   const opt = parseArgs(process.argv.slice(2));
   if (opt.deliver) { await deliver(JSON.parse(opt._[0]), {}); return; } // 后台排队子进程入口
@@ -867,13 +1022,22 @@ async function main() {
   if (cmd === 'relay') return network.relay(Number(opt._[1] ?? 7432));
   if (cmd === 'invite') { console.log(network.invite()); return; }
   if (cmd === 'join') {
-    const [, address, name = os.hostname()] = opt._;
-    if (!address) throw new Error('用法：agbridge join <中转地址:端口> [机器名]');
-    if (process.stdin.isTTY) process.stderr.write('输入中转机 agbridge invite 给出的加入码：');
-    const input = require('node:readline').createInterface({ input: process.stdin, terminal: false });
-    let group = '';
-    try { for await (const line of input) { group = line.trim(); break; } } finally { input.close(); }
-    console.log('本机 ID：' + (await network.join(address, name, group)) + '。运行 agbridge up 上线。');
+    let address = opt._[1];
+    let name = opt._[2] || os.hostname();
+    let group = opt.group || '';
+    if (opt.room) {
+      const parsed = network.parseRoomCode(opt.room);
+      address = parsed.address;
+      group = parsed.group;
+      if (opt._[1] && !opt._[2]) name = opt._[1];
+    }
+    if (!address) throw new Error('用法：agbridge join <中转地址:端口> [机器名] | agbridge join --room <地址:端口#加入码> [机器名]');
+    if (!group) {
+      if (process.stdin.isTTY) process.stderr.write('输入中转机 agbridge invite 给出的加入码：');
+      const input = require('node:readline').createInterface({ input: process.stdin, terminal: false });
+      try { for await (const line of input) { group = line.trim(); break; } } finally { input.close(); }
+    }
+    console.log('本机 ID：' + (await network.join(address, name, group, { replace: !!opt.replace })) + '。运行 agbridge up 上线。');
     return;
   }
   if (cmd === 'up') {
@@ -883,11 +1047,56 @@ async function main() {
     if (opt['allow-manage']) cliDefaults.manage = true;
     if (opt['allow-approve']) cliDefaults.approve = true;
     if (opt['allow-control']) cliDefaults.control = true;
+    const extraInboxes = parseInboxOption(opt.inbox);
+    for (const name of extraInboxes) registerInbox(HOME, name);
     const tracker = createStateTracker();
     const handlers = createNodeHandlers(cliDefaults);
-    return network.runNode(config, () => discoverMembers(true, { tracker, cliDefaults }),
-      receiveRemote, handlers.manage, handlers);
+    const abort = new AbortController();
+    const nodeStatus = { online: false, id: network.machineId(config.key), name: config.name, error: '' };
+    handlers.signal = abort.signal;
+    handlers.onStatus = (st) => {
+      nodeStatus.online = !!st.online;
+      if (st.id) nodeStatus.id = st.id;
+      nodeStatus.error = st.error || '';
+    };
+    let httpBox = null;
+    if (opt.http !== undefined) {
+      const httpPort = opt.http === true ? DEFAULT_HTTP_PORT : Number(opt.http);
+      const token = typeof opt.token === 'string' ? opt.token : (process.env.AGBRIDGE_HTTP_TOKEN || '');
+      httpBox = await startInboxHttpServer({
+        stateDir: HOME,
+        port: httpPort,
+        token,
+        extraInboxes,
+        getStatus: () => ({ ...nodeStatus }),
+        onList: () => collectListData(extraInboxes),
+        onSend: (payload) => sendBridgeMessage({
+          to: payload?.to,
+          kind: payload?.kind || 'note',
+          re: payload?.re || '',
+          body: payload?.body || '',
+          from: payload?.from || extraInboxes[0] || 'human',
+          now: !!payload?.now,
+          sync: !!payload?.sync,
+        }),
+      });
+      console.log(`本机收件箱 HTTP 已启动：http://127.0.0.1:${httpBox.port}` +
+        (extraInboxes.length ? `（收件箱：${extraInboxes.join(', ')}）` : ''));
+    }
+    const shutdown = () => {
+      abort.abort();
+      if (httpBox && httpBox.server) httpBox.server.close();
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    try {
+      return await network.runNode(config, () => discoverMembers(true, { tracker, cliDefaults, inboxes: extraInboxes }),
+        receiveRemote, handlers.manage, handlers);
+    } finally {
+      if (httpBox && httpBox.server && httpBox.server.listening) httpBox.server.close();
+    }
   }
+  if (cmd === 'inbox') return cmdInbox(opt);
   if (cmd === 'list' || cmd === 'ls') return cmdList(opt);
   if (cmd === 'send') return cmdSend(opt);
   if (cmd === 'start' || cmd === 'stop') return cmdSession(opt);
@@ -899,7 +1108,7 @@ async function main() {
     return;
   }
   if (cmd === 'log') return cmdLog(opt);
-  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 18).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 20).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   process.exitCode = cmd ? 1 : 0;
 }
 
@@ -908,5 +1117,5 @@ module.exports = {
   envelope, resolveTo, parseArgs, nameOf,
   createStateTracker, discoverMembers, receiveRemote, createNodeHandlers,
   readLocalLogs, mergeBridgeLogs, sendBridgeMessage,
-  cancelDelivery, isCancelled, deliverHuman,
+  cancelDelivery, isCancelled, deliverHuman, deliverInbox, collectListData,
 };

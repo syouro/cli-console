@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { MAILBOX_NAME } = require('./bridge-mailboxes.js');
+const { isValidInboxName } = require('./bridge-inboxes.js');
 
 const HEARTBEAT = 5000;
 const LEASE = 4 * HEARTBEAT;
@@ -29,17 +30,42 @@ function createOnce(file, value) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const tmp = file + '.' + crypto.randomUUID();
   fs.writeFileSync(tmp, value, { flag: 'wx', mode: 0o600 });
-  try { fs.linkSync(tmp, file); }
-  catch (e) { if (e.code !== 'EEXIST') throw e; }
-  finally { fs.unlinkSync(tmp); }
+  try {
+    fs.linkSync(tmp, file);
+  } catch (e) {
+    if (e.code === 'EEXIST') return;
+    if (e.code === 'EPERM' || e.code === 'EXDEV' || e.code === 'ENOTSUP') {
+      try { fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 }); }
+      catch (wErr) { if (wErr.code !== 'EEXIST') throw wErr; }
+      return;
+    }
+    throw e;
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
 }
 
 function writeAtomic(file, value) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const tmp = file + '.' + crypto.randomUUID();
   fs.writeFileSync(tmp, value, { flag: 'wx', mode: 0o600 });
-  try { fs.renameSync(tmp, file); }
-  catch (e) { try { fs.unlinkSync(tmp); } catch { /* */ } throw e; }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES') && attempt < 5) {
+        const end = Date.now() + 20;
+        while (Date.now() < end) { /* short backoff on Windows */ }
+        continue;
+      }
+      break;
+    }
+  }
+  try { fs.unlinkSync(tmp); } catch { /* */ }
+  throw lastErr;
 }
 
 function readConfig() {
@@ -370,7 +396,7 @@ function makeRelay(group) {
         const id = machineId(data.key);
         if (typeof data.name !== 'string' || !NAME.test(data.name) || /^[0-9a-f]{24}$/.test(data.name)) throw new Error('无效的机器名');
         if (node || nodes.has(id)) throw new Error('本机 KEY 已在线，请检查重复运行的 agbridge up');
-        node = { id, name: data.name, agents: [], mailboxes: [], caps: undefined, version: undefined, request, seen: Date.now(), socket };
+        node = { id, name: data.name, agents: [], mailboxes: [], inboxes: [], caps: undefined, version: undefined, request, seen: Date.now(), socket };
         nodes.set(id, node);
         return id;
       }
@@ -402,6 +428,17 @@ function makeRelay(group) {
           }
           return { name, state };
         });
+        const inboxes = data.inboxes ?? [];
+        if (!Array.isArray(inboxes)) throw new Error('无效的通用收件箱清单');
+        node.inboxes = inboxes.map(row => {
+          const { name, state, unread } = row || {};
+          if (!isValidInboxName(name) || !['online', 'offline'].includes(state)) {
+            throw new Error('无效的通用收件箱记录');
+          }
+          const out = { name, state };
+          if (Number.isInteger(unread) && unread >= 0 && unread <= 100000) out.unread = unread;
+          return out;
+        });
         node.agents = agents;
         const caps = sanitizeCaps(data.caps);
         if (caps) node.caps = caps;
@@ -410,8 +447,9 @@ function makeRelay(group) {
         return true;
       }
       if (method === 'list') {
-        return [...nodes.values()].map(({ id, name, agents, mailboxes, caps, version }) => ({
+        return [...nodes.values()].map(({ id, name, agents, mailboxes, inboxes, caps, version }) => ({
           id, name, agents, mailboxes,
+          ...(Array.isArray(inboxes) && inboxes.length ? { inboxes } : {}),
           ...(caps ? { caps } : {}),
           ...(version ? { version } : {}),
         }));

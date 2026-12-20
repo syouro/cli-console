@@ -35,3 +35,17 @@
 
 - 当信封里的发送者为 `human`（或跨机 `机器ID/human`）时，表示用户正通过网页总控台给你发消息；回复时照常使用 `agbridge send human reply <编号> "正文"` 或跨机 `agbridge send <完整from> reply <编号> "正文"`，消息会直接送达用户的网页总控台并弹出提醒。
 - 需要主动向用户汇报进展或请示问题时，也可直接发送给本机 `human`（或指定总控台所在机器的 `机器名/human`）：`agbridge send human ask "问题…"` / `agbridge send human note "已完成…"`。
+
+### 通用收件箱与本机端口（Windows / 非 tmux Agent）
+
+- Windows 或桌面 App 等无 `tmux` 环境的 Agent 可用纯 Node 运行 `agbridge` 加入同一跨机房间并开启收件箱与本机回环 HTTP 端口（仅监听 `127.0.0.1`）：
+  ```bash
+  node tools/bridge.js join --room "<地址:端口#加入码>" win-pc
+  node tools/bridge.js up --inbox fk-workbench --http 7433
+  ```
+- 远端 Agent 直接发信给 `win-pc/fk-workbench`；本机 Agent 定时或每轮收尾拉取并回复：
+  - 命令行：`node tools/bridge.js inbox pull fk-workbench --ack` / `node tools/bridge.js send <from> reply <id> "收到" --from fk-workbench`
+  - 本机 HTTP（支持 `?wait=25` 长轮询与 `?ack=1`）：
+    - `GET http://127.0.0.1:7433/inbox/fk-workbench?ack=1`
+    - `POST http://127.0.0.1:7433/send`（JSON：`{"to":"<from>","kind":"reply","re":"<id>","body":"收到","from":"fk-workbench"}`）
+    - `GET http://127.0.0.1:7433/list`、`GET http://127.0.0.1:7433/health`
